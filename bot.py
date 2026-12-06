@@ -1,0 +1,857 @@
+"""Telegram bot：命令处理 + 多源轮询 + AI 分析。"""
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+import re
+from typing import Optional
+
+from telegram import Update
+from telegram.constants import ParseMode
+from telegram.ext import ContextTypes
+
+import ai
+import config
+import monitor
+import storage
+import webhook
+
+logger = logging.getLogger(__name__)
+
+_rss_fail_count: dict[str, int] = {}
+_alerted_sources: dict[str, int] = {}
+_push_retry: dict[str, int] = {}
+_poll_busy: bool = False
+
+
+def _esc(text: str) -> str:
+    return html.escape(str(text))
+
+
+def _authorized(update: Update) -> bool:
+    return update.effective_user.id == config.ALLOWED_USER_ID
+
+
+async def _forward_to_webhooks(text: str) -> bool:
+    """转发到所有 webhook；返回是否至少一个成功（未配置时视为 False）。"""
+    if not webhook.is_configured():
+        return False
+    try:
+        result = await webhook.send_all(text)
+        ok = any(result.values()) if isinstance(result, dict) else bool(result)
+        if not ok:
+            logger.error("Webhook 全部转发失败")
+        return ok
+    except Exception as exc:
+        logger.error("Webhook 转发异常（已忽略）: %s", exc)
+        return False
+
+
+async def _send_with_retry(bot, chat_id: int, text: str, max_retries: int = 3, **kwargs) -> bool:
+    for attempt in range(1, max_retries + 1):
+        try:
+            await bot.send_message(chat_id=chat_id, text=text, **kwargs)
+            return True
+        except Exception as exc:
+            if attempt == max_retries:
+                logger.error("发送失败（已重试 %d 次）: %s", max_retries, exc)
+                return False
+            await asyncio.sleep(2 ** attempt)
+    return False
+
+
+def _source_label(post: dict) -> str:
+    return post.get("source_name") or post.get("source") or ""
+
+
+def _summary_text(post: dict) -> str:
+    if not config.SUMMARY_ENABLED:
+        return ""
+    body = (post.get("summary") or "").strip()
+    if not body:
+        return ""
+    limit = config.SUMMARY_MAX_CHARS
+    if limit > 0 and len(body) > limit:
+        body = body[:limit].rstrip() + "…"
+    return body
+
+
+_CN_BRAND_RE = re.compile(
+    r"绿云|搬瓦工|腾讯云?|阿里云?|华为云?|谷歌云|甲骨文|亚马逊|火山引擎|"
+    r"hosthatch|racknerd|colocrossing|cloudcone|v\.ps|akile|wawo|tamago|"
+    r"dartnode|bytevirt|dmit|pqs|zouter|bero|nobrand|nnb|halo"
+)
+_SPEC_RE = re.compile(r"(\d{1,2})\s*[cC]\s*(\d{1,3})\s*[gG]")
+
+
+def _history_tokens(text: str) -> set[str]:
+    """从标题提取用于筛历史记录的英文/型号 token；数字和泛硬件词不算。"""
+    tokens = set(re.findall(r"[a-z0-9]{3,}", (text or "").lower()))
+    stop = {
+        "vps", "push", "the", "and", "for", "with", "www", "com", "net", "org",
+        "http", "https", "amd", "intel", "ddr4", "ddr5", "nvme", "ssd", "hdd",
+        "kvm", "pro", "max", "plus", "year", "month",
+    }
+    out = {t for t in tokens if t not in stop and not t.isdigit()}
+    # 中文品牌词典：中文标题提不出英文 token，靠这个才能匹配到本地历史里的同款
+    for m in _CN_BRAND_RE.finditer((text or "").lower()):
+        out.add(m.group(0))
+    for m in _SPEC_RE.finditer(text or ""):
+        out.add(f"{m.group(1)}c{m.group(2)}g")
+    return out
+
+
+def _filter_history(rows: list[dict], title: str, source: str | None = None) -> list[dict]:
+    tokens = _history_tokens(title)
+    if not tokens:
+        # 中文标题提取不到型号 token 时，退回同源最近记录，避免把全站无关帖塞给 AI
+        return [r for r in rows if not source or r.get("source") == source][:20]
+    scored = []
+    for row in rows:
+        hay = ((row.get("title") or "") + " " + (row.get("summary") or "")).lower()
+        hits = [t for t in tokens if t in hay]
+        if not hits:
+            continue
+        # 品牌/长英文词权重更高，型号（2c4g）次之
+        score = sum(2 if len(t) >= 4 and t.isalpha() else 1 for t in hits)
+        scored.append((score, row))
+    if not scored:
+        return [r for r in rows if not source or r.get("source") == source][:20]
+    scored.sort(key=lambda item: -item[0])
+    return [row for _, row in scored[:20]]
+
+
+def _format_history(rows: list[dict], max_chars: int = 2500) -> str:
+    """把近期 RSS 记录压成给 AI 的比价参考，标题里通常带价格。"""
+    lines = []
+    total = 0
+    for row in rows:
+        title = (row.get("title") or "").strip()
+        if not title:
+            continue
+        summary = (row.get("summary") or "").strip().replace(chr(10), " ")
+        line = f"- [{row.get('source')}] {title}"
+        if summary:
+            line += f"｜{summary[:120]}"
+        link = row.get("link") or ""
+        if link:
+            line += f"｜{link}"
+        if total + len(line) + 1 > max_chars:
+            break
+        lines.append(line)
+        total += len(line) + 1
+    return chr(10).join(lines) or "无"
+
+
+def _build_notification(post: dict, matched_keywords: list[str], ai_text: Optional[str] = None) -> str:
+    kw_tags = " ".join(f"<code>{_esc(k)}</code>" for k in matched_keywords)
+    cat = post.get("category") or ""
+    cat_name = (monitor.CATEGORIES.get(cat)
+                or monitor.CATEGORIES.get(monitor.canonical_category(cat) or "")
+                or cat or "—")
+    text = (
+        f"🔔 <b>关键词提醒</b>  {kw_tags}\n\n"
+        f"📌 <b>{_esc(post['title'])}</b>\n"
+        f"🌐 {_esc(_source_label(post))}\n"
+        f"🏷 {_esc(cat_name)}\n"
+        f"👤 {_esc(post['author'])}\n"
+        f"🔗 {_esc(post['link'])}"
+    )
+    body = _summary_text(post)
+    if body:
+        text += f"\n\n📝 {_esc(body)}"
+    if ai_text:
+        text += f"\n\n🤖 <b>AI 分析</b>\n{_esc(ai_text)}"
+    return text
+
+
+def _build_notification_plain(post: dict, matched_keywords: list[str], ai_text: Optional[str] = None) -> str:
+    kw_tags = " ".join(matched_keywords)
+    cat = post.get("category") or ""
+    cat_name = (monitor.CATEGORIES.get(cat)
+                or monitor.CATEGORIES.get(monitor.canonical_category(cat) or "")
+                or cat or "—")
+    text = (
+        f"🔔 关键词提醒  {kw_tags}\n\n"
+        f"📌 {post['title']}\n"
+        f"🌐 {_source_label(post)}\n"
+        f"🏷 {cat_name}\n"
+        f"👤 {post['author']}\n"
+        f"🔗 {_esc(post['link'])}"
+    )
+    body = _summary_text(post)
+    if body:
+        text += f"\n\n📝 {body}"
+    if ai_text:
+        text += f"\n\n🤖 AI 分析\n{ai_text}"
+    return text
+
+
+# -- Commands --
+
+async def on_error(update, context) -> None:
+    """椒获命令/任务异常：记日志，并尽量告知用户，避免无任何反馈的静默失败。"""
+    err = getattr(context, "error", None)
+    logger.error("命令执行异常: %s", err, exc_info=err)
+    try:
+        target = None
+        if update is not None:
+            target = getattr(update, "effective_message", None) or getattr(update, "message", None)
+        text = "⚠️ 命令执行失败：" + str(err)[:200]
+        if target is not None:
+            await target.reply_text(text)
+        elif config.ALLOWED_USER_ID:
+            await context.bot.send_message(chat_id=config.ALLOWED_USER_ID, text=text)
+    except Exception as notify_exc:
+        logger.error("错误通知发送失败: %s", notify_exc)
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    srcs = "、".join(f"{s['name']}({s['key']})" for s in config.SOURCES if s.get("enabled"))
+    ai_line = f"开启（{config.AI_MODEL}）" if ai.is_enabled() else "关闭"
+    await update.message.reply_text(
+        "🤖 <b>RSShub</b> — 多源 RSS 关键词监控 + AI 分析\n\n"
+        f"<b>订阅源</b>：{_esc(srcs)}\n"
+        f"<b>AI 分析</b>：{_esc(ai_line)}\n\n"
+        "<b>关键词</b>\n"
+        "/add &lt;词&gt; [源]\n"
+        "/remove &lt;词&gt; [源]\n"
+        "/list — 列出关键词\n"
+        "\n"
+        "<b>黑名单</b>\n"
+        "/block &lt;词&gt; [源]\n"
+        "/unblock &lt;词&gt; [源]\n"
+        "/blocks — 列出黑名单\n"
+        "\n"
+        "<b>运行</b>\n"
+        "/status — 运行状态\n"
+        "/pause /resume — 暂停或恢复\n"
+        "/history [N] — 最近通知\n"
+        "/sources — 订阅源详情\n"
+        "/testhook — 测试 webhook\n\n"
+        "<b>AI</b>\n"
+        "/ai — AI 配置\n"
+        "/aitest — 测试连通性\n"
+        "/analyze &lt;标题&gt; — 手工试分析",
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
+
+
+async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    args = context.args or []
+    if not args:
+        await update.message.reply_text(
+            "用法：<code>/add &lt;关键词&gt; [源]</code>\n"
+            "例：<code>/add 大盘</code>\n"
+            "例：<code>/add 大盘 sbsb</code>\n"
+            "源可选：%s；不写则对所有源生效。" % " / ".join(src["key"] for src in config.SOURCES),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    keyword = (args[0] if args else "").strip()
+    if not keyword:
+        await update.message.reply_text("❌ 关键词不能为空", parse_mode=ParseMode.HTML)
+        return
+    rest = [a.strip().lower() for a in args[1:]]
+
+    # 智能解构：只识别订阅源 key；交易板块已全局锁定
+    source = None
+    for token in rest:
+        if token in {src["key"] for src in config.SOURCES}:
+            source = token
+        elif token in ("trade", "交易"):
+            # 兼容旧用法：交易板块已全局锁定，写了也直接忽略
+            continue
+        else:
+            valid_src = ", ".join(src["key"] for src in config.SOURCES)
+            await update.message.reply_text(
+                f"❌ 无法识别 <code>{_esc(token)}</code>\n\n<b>源</b>：{_esc(valid_src)}",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+    # 重复检验：全局规则已覆盖所有源，再加同名词的源限定规则是纯冗余
+    dup = [
+        k for k in storage.list_keywords()
+        if k["keyword"].lower() == keyword.lower()
+        and (k["source"] is None or k["source"] == source)
+    ]
+    if dup:
+        covered = "全部源" if dup[0]["source"] is None else f"源={dup[0]['source']}"
+        await update.message.reply_text(
+            f"⚠️ 已存在：<code>{_esc(keyword)}</code>（{_esc(covered)}），无需重复添加",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if storage.add_keyword(keyword, source=source, category=None):
+        scope = [f"源={source}"] if source else []
+        scope_text = f"（{'，'.join(scope)}）" if scope else "（全部）"
+        await update.message.reply_text(f"✅ 已添加：<code>{_esc(keyword)}</code> {_esc(scope_text)}", parse_mode=ParseMode.HTML)
+    else:
+        await update.message.reply_text(f"⚠️ 已存在：<code>{_esc(keyword)}</code>", parse_mode=ParseMode.HTML)
+
+
+async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    args = context.args or []
+    if not args:
+        await update.message.reply_text("用法：<code>/remove &lt;关键词&gt; [源]</code>", parse_mode=ParseMode.HTML)
+        return
+    keyword = (args[0] if args else "").strip()
+    if not keyword:
+        await update.message.reply_text("❌ 关键词不能为空", parse_mode=ParseMode.HTML)
+        return
+    rest = [a.strip().lower() for a in args[1:]]
+
+    source = None
+    for token in rest:
+        if token in {src["key"] for src in config.SOURCES}:
+            source = token
+        elif token in ("trade", "交易"):
+            continue
+        else:
+            await update.message.reply_text(
+                f"❌ 无法识别 <code>{_esc(token)}</code>\n\n"
+                f"<b>源</b>：{_esc(', '.join(src['key'] for src in config.SOURCES))}",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+    n = storage.remove_keyword(keyword, source=source)
+    if n:
+        await update.message.reply_text(f"🗑 已删除 <code>{_esc(keyword)}</code>（{n} 条）", parse_mode=ParseMode.HTML)
+    else:
+        await update.message.reply_text(f"❌ 未找到 <code>{_esc(keyword)}</code>", parse_mode=ParseMode.HTML)
+
+
+async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    kws = storage.list_keywords()
+    if not kws:
+        await update.message.reply_text("暂无关键词，用 /add 添加")
+        return
+    lines = [f"<b>关键词规则（{len(kws)} 条）</b>\n"]
+    for kw in kws:
+        flag = "✅" if kw["enabled"] else "⏸"
+        scope = []
+        if kw["source"]:
+            scope.append(kw["source"])
+        if kw["category"]:
+            scope.append(kw["category"])
+        scope_text = f" [{'/'.join(scope)}]" if scope else " [全部]"
+        mode = "" if kw["match_mode"] == "substring" else f" ({kw['match_mode']})"
+        lines.append(f"{flag} <code>{_esc(kw['keyword'])}</code>{_esc(scope_text)}{mode}")
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    args = context.args or []
+    if not args:
+        await update.message.reply_text(
+            "用法：<code>/block &lt;关键词&gt; [源]</code>\n"
+            "例：<code>/block 骗子</code>\n"
+            "例：<code>/block 套路 nodeloc</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    keyword = args[0].strip()
+    if not keyword:
+        await update.message.reply_text("❌ 关键词不能为空", parse_mode=ParseMode.HTML)
+        return
+    source = None
+    for token in (a.strip().lower() for a in args[1:]):
+        if token in {src["key"] for src in config.SOURCES}:
+            source = token
+        else:
+            valid_src = ", ".join(src["key"] for src in config.SOURCES)
+            await update.message.reply_text(
+                f"❌ 无法识别 <code>{_esc(token)}</code>\n\n<b>源</b>：{_esc(valid_src)}",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+    if storage.add_blacklist(keyword, source=source):
+        scope_text = f"（源={source}）" if source else "（全部源）"
+        await update.message.reply_text(
+            f"🚫 已加入黑名单：<code>{_esc(keyword)}</code> {_esc(scope_text)}",
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await update.message.reply_text(
+            f"⚠️ 黑名单里已有：<code>{_esc(keyword)}</code>", parse_mode=ParseMode.HTML
+        )
+
+
+async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    args = context.args or []
+    if not args:
+        await update.message.reply_text(
+            "用法：<code>/unblock &lt;关键词&gt; [源]</code>", parse_mode=ParseMode.HTML
+        )
+        return
+    keyword = args[0].strip()
+    if not keyword:
+        await update.message.reply_text("❌ 关键词不能为空", parse_mode=ParseMode.HTML)
+        return
+    source = None
+    for token in (a.strip().lower() for a in args[1:]):
+        if token in {src["key"] for src in config.SOURCES}:
+            source = token
+        else:
+            valid_src = ", ".join(src["key"] for src in config.SOURCES)
+            await update.message.reply_text(
+                f"❌ 无法识别 <code>{_esc(token)}</code>\n\n<b>源</b>：{_esc(valid_src)}",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+    n = storage.remove_blacklist(keyword, source=source)
+    if n:
+        await update.message.reply_text(
+            f"🗑 已移出黑名单：<code>{_esc(keyword)}</code>（{n} 条）",
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await update.message.reply_text(
+            f"❌ 黑名单里没有 <code>{_esc(keyword)}</code>", parse_mode=ParseMode.HTML
+        )
+
+
+async def cmd_blocks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    rules = storage.list_blacklist()
+    if not rules:
+        await update.message.reply_text("黑名单为空，用 /block 添加")
+        return
+    lines = [f"<b>黑名单（{len(rules)} 条）</b>\n"]
+    for r in rules:
+        flag = "✅" if r["enabled"] else "⏸"
+        scope = f" [{r['source']}]" if r["source"] else " [全部]"
+        mode = "" if r["match_mode"] == "substring" else f" ({r['match_mode']})"
+        lines.append(f"{flag} <code>{_esc(r['keyword'])}</code>{_esc(scope)}{mode}")
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def cmd_sources(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    lines = ["<b>订阅源</b>\n"]
+    for s in config.SOURCES:
+        state = "✅" if s.get("enabled") else "⏸"
+        lines.append(f"{state} <b>{_esc(s['name'])}</b>（<code>{_esc(s['key'])}</code>）\n   {_esc(s['feed_url'])}")
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    kws = storage.list_keywords()
+    enabled = [k for k in kws if k["enabled"]]
+    paused = storage.get_setting("paused") == "true"
+    history = storage.get_history(limit=1000)
+    ai_state = f"✅ {config.AI_MODEL}" if ai.is_enabled() else "❌ 未启用"
+    await update.message.reply_text(
+        "<b>运行状态</b>\n\n"
+        f"运行：{'⏸ 已暂停' if paused else '✅ 正常'}\n"
+        f"轮询：{config.POLL_INTERVAL}s\n"
+        f"订阅源：{len([s for s in config.SOURCES if s.get('enabled')])} 个\n"
+        f"关键词：{len(enabled)}/{len(kws)} 启用\n"
+        f"通知历史：{len(history)} 条\n"
+        f"AI：{_esc(ai_state)}",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    storage.set_setting("paused", "true")
+    await update.message.reply_text("⏸ 已暂停推送（仍会标记已读）")
+
+
+async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    storage.set_setting("paused", "false")
+    await update.message.reply_text("✅ 已恢复推送")
+
+
+async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    limit = 10
+    if context.args:
+        try:
+            limit = max(1, min(50, int(context.args[0])))
+        except ValueError:
+            pass
+    rows = storage.get_history(limit=limit)
+    if not rows:
+        await update.message.reply_text("暂无通知记录")
+        return
+    lines = [f"<b>最近 {len(rows)} 条通知</b>\n"]
+    for r in rows:
+        flag = "🤖" if r["ai_used"] else "•"
+        src = r["source"] or ""
+        lines.append(
+            f"{flag} <a href=\"{r['link']}\">{_esc(r['title'][:40])}</a>\n"
+            f"   <code>{_esc(r['keywords'])}</code> · {_esc(src)}"
+        )
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    if not ai.is_enabled():
+        await update.message.reply_text(
+            "AI 分析未启用。需在 .env 设置：\n"
+            "<code>AI_ENABLED=true</code>\n"
+            "<code>AI_BASE_URL=https://api.deepseek.com/v1</code>\n"
+            "<code>AI_API_KEY=sk-...</code>\n"
+            "<code>AI_MODEL=deepseek-chat</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    key = config.AI_API_KEY
+    masked = (key[:6] + "…" + key[-4:]) if len(key) > 12 else "***"
+    await update.message.reply_text(
+        "<b>AI 配置</b>\n\n"
+        f"状态：✅ 启用\n"
+        f"地址：<code>{_esc(config.AI_BASE_URL)}</code>\n"
+        f"模型：<code>{_esc(config.AI_MODEL)}</code>\n"
+        f"密钥：<code>{_esc(masked)}</code>\n"
+        f"超时：{config.AI_TIMEOUT}s\n"
+        f"最大输出：{config.AI_MAX_TOKENS} tokens\n"
+        f"失败时仍推送：{'是' if config.AI_FALLBACK_NOTIFY else '否'}",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def cmd_aitest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    msg = await update.message.reply_text("⏳ 测试中…")
+    ok, detail = await ai.test_connection()
+    await msg.edit_text(("✅ " if ok else "❌ ") + detail)
+
+
+async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    if not context.args:
+        await update.message.reply_text("用法：<code>/analyze &lt;标题或描述&gt;</code>", parse_mode=ParseMode.HTML)
+        return
+    if not ai.is_enabled():
+        await update.message.reply_text("AI 未启用")
+        return
+    text = " ".join(context.args)
+    msg = await update.message.reply_text("⏳ AI 分析中…")
+    result = await ai.analyze({"title": text, "summary": "", "category": "", "source_name": ""})
+    if result:
+        await msg.edit_text(result[:4000])
+    else:
+        await msg.edit_text("❌ AI 分析失败，检查 /ai 与 /aitest")
+
+
+async def cmd_testhook(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    if not webhook.is_configured():
+        await update.message.reply_text("未配置 webhook")
+        return
+    result = await webhook.send_all("🔔 RSShub webhook 测试")
+    lines = ["<b>Webhook 测试</b>\n"]
+    for name, ok in result.items():
+        lines.append(f"{'✅' if ok else '❌'} {_esc(name)}")
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+# -- Poll job --
+
+async def _send_source_alert(context, src, count):
+    name = str(src.get("name") or src.get("key") or "")
+    url = str(src.get("feed_url") or "")
+    nl = chr(10)
+    tg = "⚠️ <b>" + _esc(name) + " 连续拉取失败 " + str(count) + " 次</b>" + nl + nl + "数据源：" + url
+    pl = "⚠️ " + name + " 连续拉取失败 " + str(count) + " 次" + nl + nl + "数据源：" + url
+    ok = await _send_with_retry(context.bot, config.ALLOWED_USER_ID, tg, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    logger.info("拉取失败告警 %s：TG %s", name, "已发送" if ok else "发送失败")
+    try:
+        hook_ok = await _forward_to_webhooks(pl)
+        if webhook.is_configured():
+            logger.info("拉取失败告警 %s：webhook %s", name, "已转发" if hook_ok else "转发失败")
+    except Exception as exc:
+        logger.error("拉取失败告警 %s：webhook 失败 %s", name, exc)
+
+
+async def _send_source_recovery(context, src, count):
+    name = str(src.get("name") or src.get("key") or "")
+    nl = chr(10)
+    tg = "✅ <b>" + _esc(name) + " 拉取已恢复</b>" + nl + nl + "此前连续失败 " + str(count) + " 次。"
+    pl = "✅ " + name + " 拉取已恢复" + nl + nl + "此前连续失败 " + str(count) + " 次。"
+    ok = await _send_with_retry(context.bot, config.ALLOWED_USER_ID, tg, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    logger.info("恢复通知 %s：TG %s", name, "已发送" if ok else "发送失败")
+    try:
+        await _forward_to_webhooks(pl)
+    except Exception as exc:
+        logger.error("恢复通知 %s：webhook 失败 %s", name, exc)
+
+
+async def poll_rss(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """轮询入口：互斥保护，避免上一轮未结束时并发跑第二轮造成重复推送。"""
+    global _poll_busy
+    if _poll_busy:
+        logger.warning("上一轮轮询仍在进行，本轮跳过")
+        return
+    _poll_busy = True
+    try:
+        await _poll_once(context)
+    finally:
+        _poll_busy = False
+
+
+async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """轮询所有源，匹配关键词，AI 分析后推送。"""
+    if storage.get_setting("paused") == "true":
+        return
+    keywords = [kw for kw in storage.list_keywords() if kw["enabled"]]
+    enabled_sources = [s for s in config.SOURCES if s.get("enabled")]
+    if not enabled_sources:
+        return
+    # 无关键词时仍需拉取一次以建立基线，否则用户首次添加关键词会把历史帖子全部推送
+    if not keywords and storage.get_setting("initialized") == "true":
+        return
+
+    entries: dict[str, dict] = {}
+    for src in enabled_sources:
+        key = src["key"]
+        cats: set = set()
+        for kw in keywords:
+            if kw["source"] and kw["source"] != key:
+                continue
+            cats.add(monitor.canonical_category(kw["category"]))
+        # 源级默认版块：关键词未限制版块时，回退到源的 default_category
+        # 硬锁定：源一旦声明 default_category，就不再受关键词版块影响
+        locked = monitor.locked_category(src)
+        if locked:
+            cats = {locked}
+        try:
+            # 有 default_category 时强制按版块拉取；否则 cats 为空才回退全局源
+            need_global = not src.get("category_param") or (
+                not src.get("default_category") and (not cats or None in cats)
+            )
+            fetched: list[dict] = []
+            if need_global:
+                fetched = await monitor.fetch_source(src)
+            else:
+                for cat in cats:
+                    slug = monitor.source_slug(key, cat)
+                    if not slug:
+                        continue
+                    fetched.extend(await monitor.fetch_source(src, slug))
+
+            if fetched:
+                storage.upsert_feed_items([
+                    {
+                        "post_key": f"{key}:{e['post_id']}",
+                        "source": key,
+                        "title": e.get("title") or "",
+                        "link": e.get("link") or "",
+                        "summary": e.get("summary") or "",
+                        "published": e.get("published") or "",
+                    }
+                    for e in fetched
+                ])
+
+            # 每个源独立基线：首次接入时把当前条目全标已见，不补推历史。
+            # 全局 initialized 只管首次建库；后加的源靠这个自保。
+            if storage.get_setting("baseline:" + key) != "true":
+                if fetched:
+                    storage.mark_many_seen([f"{key}:{e['post_id']}" for e in fetched])
+                    storage.set_setting("baseline:" + key, "true")
+                    logger.info("[%s] 首次接入 — 建立基线 %d 条", key, len(fetched))
+                # 基线轮的条目一律不推送
+            else:
+                for e in fetched:
+                    entries[f"{key}:{e['post_id']}"] = e
+            if key in _alerted_sources:
+                prev_count = _alerted_sources.pop(key)
+                await _send_source_recovery(context, src, prev_count)
+            _rss_fail_count[key] = 0
+        except Exception as exc:
+            logger.error("[%s] 拉取失败: %s", key, exc)
+            _rss_fail_count[key] = _rss_fail_count.get(key, 0) + 1
+            fc = _rss_fail_count[key]
+            if fc >= config.RSS_FAIL_ALERT_THRESHOLD and key not in _alerted_sources:
+                _alerted_sources[key] = fc
+                await _send_source_alert(context, src, fc)
+
+    if not entries:
+        return
+
+    if storage.get_setting("initialized") != "true":
+        logger.info("首次轮询 — 建立基线 %d 条", len(entries))
+        storage.mark_many_seen(list(entries.keys()))
+        storage.set_setting("initialized", "true")
+        return
+
+    # 每个源允许的版块集合（来自 default_category）；源可能忽略 category 参数，必须在此再拦一道
+    source_categories: dict[str, set] = {}
+    # 专用分区源（feed 本身就是某个分区，如 SB 的 /go/trade、V2EX 的节点源）：
+    # 这类源的条目通常不带版块标签，靠 feed 自身范围限定。
+    source_section_feed: dict[str, bool] = {}
+    for src in enabled_sources:
+        dc = src.get("default_category")
+        if dc:
+            source_categories[src["key"]] = {monitor.canonical_category(dc)}
+        source_section_feed[src["key"]] = not bool(src.get("category_param"))
+
+    blacklist = [b for b in storage.list_blacklist() if b["enabled"]]
+    matched_posts: list = []
+    new_count = 0
+    for post_key, post in sorted(entries.items()):
+        if storage.is_seen(post_key):
+            continue
+        new_count += 1
+        blocked_by = monitor.is_blacklisted(post, blacklist)
+        if blocked_by:
+            storage.mark_seen(post_key)
+            logger.info("黑名单跳过 [%s]: %s", blocked_by, post["title"][:40])
+            continue
+        haystack = post["title"] + " " + monitor.strip_links(post.get("summary") or "")
+        matched = []
+        for kw in keywords:
+            if kw["source"] and kw["source"] != post["source"]:
+                continue
+            allowed = source_categories.get(post["source"])
+            if allowed is not None:
+                post_cat = monitor.canonical_category(post["category"])
+                if post_cat is None:
+                    if not source_section_feed.get(post["source"], False):
+                        continue
+                elif post_cat not in allowed:
+                    continue
+            if kw["category"]:
+                kw_cat = monitor.canonical_category(kw["category"])
+                post_cat = monitor.canonical_category(post["category"])
+                if kw_cat != post_cat:
+                    continue
+            if monitor.matches(haystack, kw["keyword"], kw["match_mode"]):
+                matched.append(kw["keyword"])
+        if matched:
+            matched_posts.append((post_key, post, matched))
+        else:
+            # 未命中的立即标已见，避免下轮重复扫描
+            storage.mark_seen(post_key)
+
+    if new_count:
+        logger.debug("轮询 — %d 条新帖，%d 条命中", new_count, len(matched_posts))
+    if not matched_posts:
+        return
+    logger.info("轮询 — 推送 %d 条", len(matched_posts))
+
+    cap = config.MAX_NOTIFICATIONS_PER_POLL
+    to_send = matched_posts[:cap]
+    overflow = matched_posts[cap:]
+
+    sent = 0
+    for post_key, post, kws in to_send:
+        ai_text = None
+        if ai.is_enabled():
+            if config.AI_FETCH_FULLTEXT:
+                content = await monitor.fetch_topic_content(post, config.AI_MAX_INPUT_CHARS)
+                if content:
+                    post = {**post, "content": content}
+                    logger.info("[正文] %s 字: %s", len(content), post["title"][:30])
+            # 历史池要大：行情靠全量库匹配，截断会漏同款
+            history_rows = storage.recent_feed_items(limit=5000)
+            history_rows = [r for r in history_rows if r.get("link") != post.get("link")]
+            history_rows = _filter_history(history_rows, post.get("title") or "", post.get("source"))
+            history = _format_history(history_rows)
+            ai_text = await ai.analyze(post, history)
+            if ai_text:
+                logger.info("[AI] 已分析: %s", post["title"][:40])
+        msg = _build_notification(post, kws, ai_text)
+        ok = await _send_with_retry(
+            context.bot, config.ALLOWED_USER_ID, msg,
+            parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+        )
+        hook_ok = await _forward_to_webhooks(_build_notification_plain(post, kws, ai_text))
+        delivered = ok or hook_ok
+        status = "sent" if delivered else "failed"
+        if delivered:
+            storage.mark_seen(post_key)
+            _push_retry.pop(post_key, None)
+        else:
+            tries = _push_retry.get(post_key, 0) + 1
+            _push_retry[post_key] = tries
+            if tries >= config.PUSH_MAX_RETRIES:
+                storage.mark_seen(post_key)
+                _push_retry.pop(post_key, None)
+                logger.error("推送连续失败 %d 次，放弃: %s", tries, post["title"][:40])
+            else:
+                logger.warning("推送失败，第 %d 次，下轮重试: %s", tries, post["title"][:40])
+        for kw in kws:
+            storage.log_notification(
+                post_key, post["post_id"], post["source"],
+                kw, post["title"], post["link"], post["category"], post["author"],
+                status, ai_used=bool(ai_text),
+            )
+        if delivered:
+            sent += 1
+        await asyncio.sleep(0.3)
+
+    if overflow:
+        lines_out = []
+        lines_out.append("⚠️ 本轮命中 " + str(len(matched_posts)) + " 条，已推 " + str(len(to_send)) + " 条，其余 " + str(len(overflow)) + " 条汇总：")
+        for post_key, post, kws in overflow:
+            kw_str = " ".join(_esc(k) for k in kws)
+            lines_out.append("• " + kw_str + " — " + _esc(post["title"]) + " " + _esc(post["link"]))
+        # TG 单条上限 4096 字符，超长分块发送
+        chunks = []
+        buf = ""
+        for ln_out in lines_out:
+            if buf and len(buf) + len(ln_out) + 1 > 3500:
+                chunks.append(buf)
+                buf = ln_out
+            else:
+                buf = (buf + chr(10) + ln_out) if buf else ln_out
+        if buf:
+            chunks.append(buf)
+        all_ok = True
+        for chunk in chunks:
+            ok_c = await _send_with_retry(
+                context.bot, config.ALLOWED_USER_ID, chunk,
+                parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+            )
+            all_ok = all_ok and ok_c
+            hook_c = await _forward_to_webhooks(chunk)
+            all_ok = all_ok or hook_c
+        status_ov = "sent" if all_ok else "failed"
+        if not all_ok:
+            logger.error("汇总推送失败，%d 条未送达" % len(overflow))
+        for post_key, post, kws in overflow:
+            if all_ok:
+                storage.mark_seen(post_key)
+            for kw in kws:
+                storage.log_notification(
+                    post_key, post["post_id"], post["source"],
+                    kw, post["title"], post["link"], post["category"], post["author"],
+                    status_ov, ai_used=False,
+                )
+
+    logger.info("轮询完成 — 推送 %d，汇总 %d", sent, len(overflow))
+    storage.cleanup_old_seen(keep_days=config.SEEN_KEEP_DAYS)
+    storage.cleanup_old_notifications(keep_days=30)
+    storage.cleanup_old_feed_items(keep_days=config.SEEN_KEEP_DAYS)

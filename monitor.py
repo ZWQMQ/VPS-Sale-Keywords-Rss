@@ -1,0 +1,297 @@
+"""多订阅源拉取 + 关键词匹配。不含 Telegram 代码。"""
+from __future__ import annotations
+
+import html
+import logging
+import re
+from typing import Any, Optional
+
+import aiohttp
+import feedparser
+
+from config import SOURCES
+
+logger = logging.getLogger(__name__)
+
+_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Cache-Control": "no-cache",
+}
+
+_SCRIPT_RE = re.compile(r"(?is)<(script|style)\b.*?</\1>")
+_BLOCK_RE = re.compile(r"(?i)</?(?:p|div|br|li|tr|h[1-6]|blockquote)\b[^>]*>")
+_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+
+
+# NodeSeek 版块中文名
+CATEGORIES: dict[str, str] = {
+    "daily": "日常", "tech": "技术", "info": "情报", "review": "测评",
+    "trade": "交易", "carpool": "拼车", "dev": "Dev", "photo-share": "贴图",
+    "expose": "曝光", "sandbox": "沙盒",
+}
+
+
+def clean_summary(value: str) -> str:
+    """RSS 的 HTML 片段 → 单行纯文本。"""
+    if not value:
+        return ""
+    text = str(value)
+    text = _SCRIPT_RE.sub(" ", text)
+    text = _BLOCK_RE.sub(" ", text)
+    text = _TAG_RE.sub("", text)
+    text = html.unescape(text)
+    return _WS_RE.sub(" ", text).strip()
+
+
+# 版块别名：不同订阅源对同一版块用不同写法，统一归一到 canonical
+CATEGORY_ALIASES: dict[str, str] = {
+    "trade": "trade", "交易": "trade",
+    "service transfers": "trade", "service transfer": "trade",
+    "tech": "tech", "技术": "tech",
+    "info": "info", "情报": "info",
+    "daily": "daily", "日常": "daily",
+    "review": "review", "测评": "review",
+    "carpool": "carpool", "拼车": "carpool",
+    "dev": "dev",
+    "expose": "expose", "曝光": "expose",
+    "sandbox": "sandbox", "沙盒": "sandbox",
+    "photo-share": "photo-share", "贴图": "photo-share",
+}
+
+# canonical -> 各源实际使用的经典值（仅支持 category 参数的源需要）
+_SOURCE_SLUGS: dict[str, dict[str, str]] = {
+    "nodeseek": {
+        "trade": "trade", "tech": "tech", "info": "info", "daily": "daily",
+        "review": "review", "carpool": "carpool", "dev": "dev",
+        "expose": "expose", "sandbox": "sandbox", "photo-share": "photo-share",
+    },
+}
+
+
+def canonical_category(value):
+    """把版块名归一成 canonical；未识别返回 None（不能原样返回，否则任意词都能当版块）。"""
+    if value is None:
+        return None
+    raw = str(value).strip().lower()
+    if not raw:
+        return None
+    return CATEGORY_ALIASES.get(raw)
+
+
+def locked_category(source: dict[str, Any]):
+    """源的硬锁定版块（来自 default_category）。非空时任何关键词都不得扩大范围。"""
+    dc = (source or {}).get("default_category")
+    return canonical_category(dc) if dc else None
+
+
+def is_known_category(value) -> bool:
+    return canonical_category(value) is not None
+
+
+def source_slug(source_key: str, canonical):
+    """把 canonical 翻译成该源接受的参数值；不支持则返回 None。"""
+    if canonical is None:
+        return None
+    mapping = _SOURCE_SLUGS.get(source_key)
+    if not mapping:
+        return None
+    return mapping.get(canonical)
+
+
+def get_source(key: str) -> Optional[dict[str, Any]]:
+    for src in SOURCES:
+        if src["key"] == key:
+            return src
+    return None
+
+
+def _extract_post_id(entry: dict, kind: str) -> Optional[str]:
+    raw_id = str(entry.get("id") or "").strip()
+    link = str(entry.get("link") or "").strip()
+    if kind == "nodeseek":
+        try:
+            pid = int(raw_id)
+            return str(pid) if pid else None
+        except (ValueError, TypeError):
+            return None
+    # generic：从 id/link 里的 /t/<数字> 取稳定标识（SB 为 /t/123/，V2EX 为 tag: URI）
+    pat = re.compile("/t/([0-9]+)")
+    for candidate in (raw_id, link):
+        m = pat.search(candidate)
+        if m:
+            return kind + ":" + m.group(1)
+    return raw_id or link or None
+
+
+def _parse_entries(raw: str, source: dict[str, Any]) -> list[dict]:
+    feed = feedparser.parse(raw)
+    kind = source.get("kind", "generic")
+    entries: list[dict] = []
+    for entry in feed.entries:
+        post_id = _extract_post_id(entry, kind)
+        if not post_id:
+            continue
+
+        tags = entry.get("tags") or []
+        cat = tags[0].get("term", "") if tags else ""
+
+        raw_summary = entry.get("summary") or ""
+        if not raw_summary:
+            contents = entry.get("content") or []
+            if contents:
+                raw_summary = contents[0].get("value", "")
+
+        author = entry.get("author", "")
+        if isinstance(author, dict):
+            author = author.get("name", "")
+
+        entries.append(
+            {
+                "post_id": str(post_id),
+                "source": source["key"],
+                "source_name": source["name"],
+                "title": (entry.get("title") or "").strip(),
+                "link": entry.get("link", ""),
+                "category": cat,
+                "author": str(author or "").strip(),
+                "summary": clean_summary(raw_summary),
+                "published": entry.get("published", "") or entry.get("updated", ""),
+            }
+        )
+    return entries
+
+
+async def fetch_source(
+    source: dict[str, Any],
+    category: Optional[str] = None,
+) -> list[dict]:
+    """拉取单个订阅源。category 仅对支持参数的源有效。"""
+    url = source["feed_url"]
+    if category and source.get("category_param"):
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}category={category}"
+
+    timeout = aiohttp.ClientTimeout(total=30)
+    headers = dict(_HEADERS)
+    try:
+        from urllib.parse import urlparse
+        origin = urlparse(source["feed_url"])
+        headers["Referer"] = f"{origin.scheme}://{origin.netloc}/"
+    except Exception:
+        pass
+
+    async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+        async with session.get(url) as resp:
+            if resp.status != 200:
+                raise aiohttp.ClientError(f"HTTP {resp.status} from {url}")
+            raw = await resp.text()
+
+    return _parse_entries(raw, source)
+
+
+_NODELOC_TOPIC_RE = re.compile(r"https?://(?:www\.)?nodeloc\.com/t/([0-9]+)")
+_ARTICLE_OP_RE = re.compile(r'<article[^>]*class="[^"]*\bop\b[^"]*"[^>]*>(.*?)</article>', re.S | re.I)
+_PROSE_RE = re.compile(r'<div[^>]*class="[^"]*\bprose\b[^"]*"[^>]*>(.*?)</div>', re.S | re.I)
+
+
+def _extract_nodeloc_op(raw: str) -> str:
+    m = _ARTICLE_OP_RE.search(raw)
+    chunk = m.group(1) if m else raw
+    p = _PROSE_RE.search(chunk)
+    if not p:
+        return ""
+    text = p.group(1)
+    text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", text)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|li|div|h[1-6]|tr|blockquote)>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
+async def fetch_topic_content(post: dict, max_chars: int = 4000) -> Optional[str]:
+    """抓取 NodeLoc 原帖首楼正文；仅支持 nodeloc.com/t/<id>，失败返回 None。"""
+    link = post.get("link") or ""
+    m = _NODELOC_TOPIC_RE.search(link)
+    if not m:
+        return None
+    url = f"https://www.nodeloc.com/t/{m.group(1)}"
+    timeout = aiohttp.ClientTimeout(total=15)
+    try:
+        async with aiohttp.ClientSession(headers=dict(_HEADERS), timeout=timeout) as session:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    logger.warning("正文抓取 HTTP %s: %s", resp.status, url)
+                    return None
+                raw = await resp.text()
+    except Exception as exc:
+        logger.warning("正文抓取失败 %s: %s", url, exc)
+        return None
+    text = _extract_nodeloc_op(raw)
+    if not text:
+        return None
+    if max_chars > 0 and len(text) > max_chars:
+        text = text[:max_chars].rstrip() + "…"
+    return text
+
+
+_URL_START_RE = re.compile(r"https?://|www\.", re.I)
+_URL_STOP_RE = re.compile(r"[ \t\r\n\u4e00-\u9fff<>）)】」》]")
+
+
+def strip_links(text: str) -> str:
+    """去掉 URL，避免链接里的字符被当成关键词命中；遇中文或空白即截止。"""
+    if not text:
+        return ""
+    out = []
+    i = 0
+    while True:
+        m = _URL_START_RE.search(text, i)
+        if not m:
+            out.append(text[i:])
+            break
+        out.append(text[i:m.start()])
+        stop = _URL_STOP_RE.search(text, m.end())
+        i = stop.start() if stop else len(text)
+        out.append(" ")
+    return "".join(out)
+
+
+def matches(title: str, keyword: str, match_mode: str = "substring") -> bool:
+    if match_mode == "regex":
+        try:
+            return bool(re.search(keyword, title, re.IGNORECASE))
+        except re.error:
+            logger.warning("Invalid regex %r — treated as no-match", keyword)
+            return False
+    hay = (title or "").lower()
+    kw = (keyword or "").lower()
+    # 短纯英文关键词（rn/ccs/cdt 等）容易命中单词内部，要求词边界
+    if kw.isascii() and kw.isalpha() and len(kw) <= 4:
+        return re.search(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", hay) is not None
+    return kw in hay
+
+
+def is_blacklisted(post: dict, blacklist: list[dict]) -> Optional[str]:
+    """命中黑名单则返回命中的词，否则 None。title + summary 一起匹配。"""
+    haystack = (post.get("title") or "") + " " + (post.get("summary") or "")
+    for rule in blacklist:
+        if not rule.get("enabled", True):
+            continue
+        src = rule.get("source")
+        if src and src != post.get("source"):
+            continue
+        keyword = (rule.get("keyword") or "").strip()
+        if not keyword:
+            continue
+        if matches(haystack, keyword, rule.get("match_mode") or "substring"):
+            return keyword
+    return None

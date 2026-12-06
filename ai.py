@@ -1,0 +1,338 @@
+"""AI 分析：调用 OpenAI 兼容接口，对命中的帖子给出交易建议。"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+import aiohttp
+
+import config
+
+logger = logging.getLogger(__name__)
+
+_FX_CACHE = {"at": 0.0, "text": "", "ok": False}
+_FX_FALLBACK = "未获取，按近期汇率折算并注明"
+
+
+def is_enabled() -> bool:
+    return bool(config.AI_ENABLED and config.AI_API_KEY and config.AI_BASE_URL)
+
+
+def _strip_citation_parens(text):
+    """删除形如“(域名：https://...)„的引用括号；正文里带 URL 的普通括号保留。"""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == chr(40):
+            j = text.find(chr(41), i + 1)
+            if j > i:
+                inner = text[i + 1:j]
+                if "http" in inner:
+                    head = inner.split("http", 1)[0]
+                    citation = (chr(65306) in head) and (" " not in head.strip()) and len(head) < 40
+                    if citation:
+                        i = j + 1
+                        continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _today() -> str:
+    return datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+
+
+async def _fx_note() -> str:
+    """获取 USD/EUR 对 CNY 的参考汇率；成功缓存 12 小时，失败缓存 1 小时。"""
+    now = time.time()
+    ttl = 12 * 3600 if _FX_CACHE["ok"] else 3600
+    if _FX_CACHE["at"] and now - _FX_CACHE["at"] < ttl:
+        return _FX_CACHE["text"] or _FX_FALLBACK
+    try:
+        timeout = aiohttp.ClientTimeout(total=8)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get("https://open.er-api.com/v6/latest/USD") as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    rates = data.get("rates") or {}
+                    cny = float(rates.get("CNY") or 0)
+                    eur = float(rates.get("EUR") or 0)
+                    if cny > 0:
+                        text = f"1 USD≈{cny:.2f} CNY"
+                        if eur > 0:
+                            text += f"，1 EUR≈{cny / eur:.2f} CNY"
+                        text += "（自动获取）"
+                        _FX_CACHE.update(at=now, text=text, ok=True)
+                        return text
+                else:
+                    logger.warning("汇率接口 HTTP %s", resp.status)
+    except Exception as exc:
+        logger.warning("汇率获取失败: %s", exc)
+    _FX_CACHE.update(at=now, text=_FX_FALLBACK, ok=False)
+    return _FX_FALLBACK
+
+
+_BOILER_RE = re.compile(r"(未提供|未说明|未注明|未提及|无法确认|无法计算|信息不足|原帖|帖子未|正文未|仅显示|费用未知|周期未知|日期未知|不详|未知)")
+
+
+def _strip_boilerplate(text: str) -> str:
+    """删掉概况末尾的免责声明/缺失说明，保留有效字段。"""
+    idx = text.find("【行情】")
+    head, tail = (text[:idx], text[idx:]) if idx > 0 else (text, "")
+    head = re.sub(r"[（(][^（）()]*?(未提供|未说明|未注明|未提及|无法确认|无法计算|信息不足|未知)[^（）()]*?[）)]", "", head)
+    parts = re.split(r"(?<=[。；;，,])", head)
+    while parts and not parts[-1].strip():
+        parts.pop()
+    while len(parts) > 1 and _BOILER_RE.search(parts[-1]):
+        parts.pop()
+    head = "".join(parts).rstrip("；;，, ")
+    if tail:
+        return head.rstrip() + chr(10) + chr(10) + tail.lstrip()
+    return head
+
+
+_POST_EXPIRY_RE = re.compile(r"((到期日?|下次续费|续费日).{0,16}?20\d{2}|20\d{2}.{0,10}?(到期日|到期))")
+_AI_EXPIRY_RE = re.compile(r"(到期日|到期)[：:]\s*(20\d{2}[-/年]\d{1,2}[-/月]\d{1,2}日?)")
+
+
+def _mark_inferred_expiry(text: str, post: dict) -> str:
+    """原帖没有明确到期日时，把 AI 算出的到期日标成“推算”，避免当事实。"""
+    raw = (post.get("content") or "") + " " + (post.get("summary") or "")
+    if _POST_EXPIRY_RE.search(raw):
+        return text
+    out = []
+    for line in text.splitlines():
+        if "推算" not in line:
+            line = _AI_EXPIRY_RE.sub(lambda m: f"{m.group(1)}：推算 {m.group(2)}", line)
+        out.append(line)
+    return chr(10).join(out)
+
+
+_FX_PAREN_RE = re.compile(
+    r"[（(][^（）()]{0,60}?(?:汇率|1\s*(?:USD|美元|刀)\s*[≈=~]\s*[\d.]+)[^（）()]{0,60}?[）)]"
+)
+_FX_CLAUSE_RE = re.compile(
+    r"[，,；;、]?\s*按[^，。；;\n]{0,30}?(?:汇率|1\s*(?:USD|美元|刀)\s*[≈=~])[^，。；;\n]{0,20}"
+)
+
+
+def _strip_fx_note(text: str) -> str:
+    """删掉汇率说明（括号式或尾句），保留金额本身。"""
+    if not text:
+        return text
+    out = _FX_PAREN_RE.sub("", text)
+    out = _FX_CLAUSE_RE.sub("", out)
+    out = re.sub(r"[ \t]+([。；，])", r"\1", out)
+    out = re.sub(r"（\s*）|\(\s*\)", "", out)
+    return out
+
+
+_PREMIUM_TAG_RE = re.compile(r"^\s*(?:【[^】]{1,8}】|\[[^\]]{1,8}\]|（[^）]{1,8}）|\([^)]{1,8}\))?\s*[+＋]\s*(\d{2,6})")
+_PREMIUM_KW_RE = re.compile(r"(?:溢价|剩余价值|加价)\s*[+＋]?\s*(\d{2,6})")
+
+
+def _premium_hint(post: dict) -> str:
+    """标题/正文出现「+200」「溢价200」时，给模型一条确定性提示，避免把加价当售价。"""
+    title = post.get("title") or ""
+    body = (post.get("summary") or "")[:200]
+    trade = ("出", "收", "卖", "转", "溢价", "剩余价值", "加价")
+    # 标题以 +N 开头时容易被误认为国际区号（+86），因此要求同时出现交易词
+    m = _PREMIUM_TAG_RE.match(title) if any(w in title for w in trade) else None
+    if not m:
+        m = _PREMIUM_KW_RE.search(title + " " + body)
+    if not m:
+        return ""
+    n = m.group(1)
+    return (f"提示：{n} 是在剩余价值基础上的加价（溢价），不是出售价；"
+            f"出售价 = 剩余价值 + {n}，且溢价就是 {n}。")
+
+
+_BRANDS = ("绿云","搬瓦工","腾讯云","阿里云","华为云","谷歌云","甲骨文","亚马逊","火山引擎",
+           "hosthatch","racknerd","colocrossing","cloudcone","v.ps","akile","wawo","tamago",
+           "dartnode","bytevirt","dmit","pqs","zouter","bero","nobrand","nnb","halo","ovh","hetzner")
+_SPEC_HINT_RE = re.compile(r"(\b(?!19\d{2}\b|20\d{2}\b)\d{4}\b|\b\d{1,2}\s*[cC]\s*\d{1,3}\s*[gG]\b|\d{1,2}\s*[Tt][Bb]\b)")
+
+def _search_hint(post: dict) -> str:
+    """按帖子语言/内容给出具体搜索词，提高联网搜索命中同款帖的概率。"""
+    title = post.get("title") or ""
+    body = (post.get("content") or post.get("summary") or "")[:600]
+    text = title + " " + body
+    low = text.lower()
+    brand = next((b for b in _BRANDS if b.lower() in low), "")
+    spec = ""
+    m = _SPEC_HINT_RE.search(title) or _SPEC_HINT_RE.search(body)
+    if m:
+        spec = m.group(0).replace(" ", "")
+    key = " ".join(x for x in (brand, spec) if x)
+    if not brand:
+        # 没识别出品牌时，用标题片段代替，避免只用“1c1g”这种过宽词
+        frag = re.sub(r"[^\w\u4e00-\u9fff]+", " ", title).strip()[:12]
+        if frag:
+            key = spec + " " + frag if spec else frag
+    cn = bool(re.search(r"[\u4e00-\u9fff]", title + body))
+    if cn:
+        q1 = ("site:nodeseek.com " + key).strip()
+        q2 = (key + " 溢价 剩余价值 转让").strip()
+        tail = "若 nodeseek 无同款，再用 site:lowendtalk.com 查。"
+    else:
+        q1 = ("site:lowendtalk.com " + key).strip()
+        q2 = ("site:nodeseek.com " + key).strip()
+        tail = "两边都查，优先 LET。"
+    if not key:
+        return ""
+    return ("搜索建议（按顺序）： 1) " + q1 + "； 2) " + q2 + "； " + tail)
+
+
+def _build_user_prompt(post: dict, fx: str, today: str, history: str = "") -> str:
+    category = post.get("category") or ""
+    cat_name = category
+    try:
+        from monitor import CATEGORIES
+        cat_name = CATEGORIES.get(category, category) or category
+    except Exception:
+        pass
+    content = (post.get("content") or post.get("summary") or "").strip() or "（无正文）"
+    limit = config.AI_MAX_INPUT_CHARS
+    if limit > 0 and len(content) > limit:
+        content = content[:limit].rstrip() + "…"
+    prompt = config.AI_USER_PROMPT.format(
+        source=post.get("source_name") or post.get("source") or "",
+        category=cat_name,
+        title=post.get("title") or "",
+        summary=content,
+        fx=fx,
+        today=today,
+        history=history or "无",
+    )
+    for hint in (_premium_hint(post), _search_hint(post)):
+        if hint:
+            prompt += chr(10) + hint
+    return prompt
+
+
+async def analyze(post: dict, history: str = "") -> Optional[str]:
+    """返回分析文本；失败返回 None（不抛异常，不影响推送）。"""
+    if not is_enabled():
+        return None
+
+    fx = await _fx_note()
+    payload = {
+        "model": config.AI_MODEL,
+        "messages": [
+            {"role": "system", "content": config.AI_SYSTEM_PROMPT},
+            {"role": "user", "content": _build_user_prompt(post, fx, _today(), history)},
+        ],
+        "temperature": config.AI_TEMPERATURE,
+        "max_tokens": config.AI_MAX_TOKENS,
+        "stream": False,
+    }
+    # 服务端内置联网搜索：由 provider 执行，不需要本地搜索服务
+    if config.AI_WEB_SEARCH:
+        payload["tools"] = [{"type": "web_search"}]
+    url = f"{config.AI_BASE_URL}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {config.AI_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=config.AI_TIMEOUT)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            body = None
+            for attempt in (1, 2):
+                async with session.post(url, json=payload, headers=headers) as resp:
+                    text = await resp.text()
+                    if resp.status == 200:
+                        body = text
+                        break
+                    # 429 / 5xx 多为上游瞬时限流或波动，短暂退避后重试一次
+                    if attempt == 1 and resp.status in (429, 500, 502, 503, 504):
+                        logger.warning("AI 分析 HTTP %s，3s 后重试: %s", resp.status, text[:160])
+                        await asyncio.sleep(3)
+                        continue
+                    logger.error(
+                        "AI 分析失败 HTTP %s: %s", resp.status, text[:300]
+                    )
+                    return None
+            if body is None:
+                return None
+            import json
+            data = json.loads(body)
+            choices = data.get("choices") or []
+            if not choices:
+                logger.error("AI 返回无 choices: %s", body[:300])
+                return None
+            content = (choices[0].get("message") or {}).get("content") or ""
+            content = content.strip()
+            # 模型偶尔仍写开场白：从第一个段标开始，丢弃前面的废话。
+            # 防污染：部分模型会把工具调用语法当正文输出（如 <search><query>...）
+            if "<search" in content.lower() or "<query>" in content.lower():
+                logger.warning("AI 输出包含工具调用语法，丢弃: %s", content[:80])
+                return None
+            mark_start = content.find("【")
+            if mark_start < 0:
+                logger.warning("AI 输出缺少段标，丢弃: %s", content[:80])
+                return None
+            if mark_start > 0:
+                content = content[mark_start:]
+            # 企微使用纯文本，Markdown 链接转为可见的原始 URL。
+            content = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", r"\1：\2", content)
+            content = _strip_citation_parens(content)
+            content = _strip_fx_note(content)
+            content = _mark_inferred_expiry(content, post)
+            content = _strip_boilerplate(content)
+            if not content:
+                return None
+            limit = config.AI_MAX_BYTES
+            if limit > 0 and len(content.encode("utf-8")) > limit:
+                cut = content
+                for mark in (chr(10), "。", "！", "？", "；"):
+                    pos = cut.rfind(mark)
+                    while pos > 0 and len(cut[: pos + 1].encode("utf-8")) > limit:
+                        cut = cut[:pos]
+                        pos = cut.rfind(mark)
+                    if pos > 0:
+                        cut = cut[: pos + 1]
+                        break
+                content = cut.rstrip()
+                while content and len(content.encode("utf-8")) > limit:
+                    content = content[:-1]
+            return content
+    except Exception as exc:
+        logger.error("AI 分析异常: %s", exc)
+        return None
+
+
+async def test_connection() -> tuple[bool, str]:
+    """供 /aitest 使用：发一个极短的请求验证配置。"""
+    if not config.AI_API_KEY:
+        return False, "AI_API_KEY 未配置"
+    payload = {
+        "model": config.AI_MODEL,
+        "messages": [{"role": "user", "content": "回复 OK 两个字母即可"}],
+        "max_tokens": 10,
+        "stream": False,
+    }
+    url = f"{config.AI_BASE_URL}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {config.AI_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    try:
+        timeout = aiohttp.ClientTimeout(total=30)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(url, json=payload, headers=headers) as resp:
+                body = await resp.text()
+                if resp.status != 200:
+                    return False, f"HTTP {resp.status}: {body[:200]}"
+                import json
+                data = json.loads(body)
+                text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+                return True, f"模型 {config.AI_MODEL} 正常响应: {text.strip()[:60]}"
+    except Exception as exc:
+        return False, f"请求异常: {exc}"

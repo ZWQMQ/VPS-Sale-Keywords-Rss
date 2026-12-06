@@ -1,0 +1,415 @@
+"""SQLite 存储：关键词（含源维度）、已见帖子、通知历史、设置。"""
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from typing import Optional
+
+import config
+
+
+@contextmanager
+def _conn():
+    """每次操作开新连接，退出时提交并关闭。
+
+    sqlite3 的 `with conn:` 只提交事务、不关连接，
+    高频轮询下会持续泄漏 fd，最终 Too many open files。
+    """
+    conn = sqlite3.connect(config.DATABASE_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    with _conn() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS keywords (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                keyword    TEXT NOT NULL,
+                source     TEXT,          -- NULL = 所有源
+                category   TEXT,          -- NULL = 所有版块
+                match_mode TEXT NOT NULL DEFAULT 'substring',
+                enabled    INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                UNIQUE(keyword, source, category)
+            );
+
+            CREATE TABLE IF NOT EXISTS seen_posts (
+                post_key TEXT PRIMARY KEY,   -- "<source>:<post_id>"
+                seen_at  TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS notifications (
+                id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                post_key TEXT NOT NULL,
+                post_id  TEXT NOT NULL,
+                source   TEXT NOT NULL,
+                keyword  TEXT NOT NULL,
+                title    TEXT NOT NULL,
+                link     TEXT NOT NULL,
+                category TEXT NOT NULL,
+                author   TEXT NOT NULL,
+                status   TEXT NOT NULL DEFAULT 'sent',
+                ai_used  INTEGER NOT NULL DEFAULT 0,
+                sent_at  TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS feed_items (
+                post_key   TEXT PRIMARY KEY,
+                source     TEXT NOT NULL,
+                title      TEXT NOT NULL,
+                link       TEXT NOT NULL,
+                summary    TEXT,
+                published  TEXT,
+                first_seen TEXT NOT NULL,
+                last_seen  TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_feed_items_last_seen ON feed_items(last_seen);
+
+            CREATE TABLE IF NOT EXISTS blacklist (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                keyword    TEXT NOT NULL,
+                source     TEXT,          -- NULL = 所有源
+                match_mode TEXT NOT NULL DEFAULT 'substring',
+                enabled    INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                UNIQUE(keyword, source)
+            );
+            """
+        )
+        conn.commit()
+
+
+# ── Keywords ──────────────────────────────────────────────
+
+def add_keyword(
+    keyword: str,
+    source: Optional[str] = None,
+    category: Optional[str] = None,
+    match_mode: str = "substring",
+) -> bool:
+    with _conn() as conn:
+        existing = conn.execute(
+            """SELECT 1 FROM keywords
+               WHERE keyword = ? COLLATE NOCASE
+                 AND (source IS ? OR source = ?)
+                 AND (category IS ? OR category = ?)""",
+            (keyword, source, source, category, category),
+        ).fetchone()
+        if existing:
+            return False
+        try:
+            conn.execute(
+                """INSERT INTO keywords
+                   (keyword, source, category, match_mode, created_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (keyword, source, category, match_mode, datetime.utcnow().isoformat()),
+            )
+            conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+
+def remove_keyword(
+    keyword: str,
+    source: Optional[str] = None,
+    category: Optional[str] = None,
+) -> int:
+    """按 keyword + 可选 source/category 删除规则；都未指定则删该词全部。"""
+    clauses = ["keyword = ? COLLATE NOCASE"]
+    params: list = [keyword]
+    if source:
+        clauses.append("source = ?")
+        params.append(source)
+    if category:
+        clauses.append("category = ?")
+        params.append(category)
+    sql = "DELETE FROM keywords WHERE " + " AND ".join(clauses)
+    with _conn() as conn:
+        cur = conn.execute(sql, params)
+        return cur.rowcount
+
+
+def list_keywords(source: Optional[str] = None) -> list[dict]:
+    with _conn() as conn:
+        if source:
+            rows = conn.execute(
+                """SELECT keyword, source, category, match_mode, enabled
+                   FROM keywords WHERE source IS NULL OR source = ?
+                   ORDER BY created_at""",
+                (source,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT keyword, source, category, match_mode, enabled
+                   FROM keywords ORDER BY created_at"""
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def set_keyword_enabled(keyword: str, enabled: bool, source: Optional[str] = None) -> int:
+    with _conn() as conn:
+        if source:
+            cur = conn.execute(
+                "UPDATE keywords SET enabled = ? WHERE keyword = ? COLLATE NOCASE AND source = ?",
+                (1 if enabled else 0, keyword, source),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE keywords SET enabled = ? WHERE keyword = ? COLLATE NOCASE",
+                (1 if enabled else 0, keyword),
+            )
+        conn.commit()
+        return cur.rowcount
+
+
+# ── Blacklist ────────────────────────────────────────────
+
+def add_blacklist(
+    keyword: str,
+    source: Optional[str] = None,
+    match_mode: str = "substring",
+) -> bool:
+    keyword = (keyword or "").strip()
+    if not keyword:
+        return False
+    with _conn() as conn:
+        existing = conn.execute(
+            """SELECT 1 FROM blacklist
+               WHERE keyword = ? COLLATE NOCASE
+                 AND (source IS ? OR source = ?)""",
+            (keyword, source, source),
+        ).fetchone()
+        if existing:
+            return False
+        try:
+            conn.execute(
+                """INSERT INTO blacklist
+                   (keyword, source, match_mode, created_at)
+                   VALUES (?, ?, ?, ?)""",
+                (keyword, source, match_mode, datetime.utcnow().isoformat()),
+            )
+            conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+
+def remove_blacklist(keyword: str, source: Optional[str] = None) -> int:
+    """按 keyword + 可选 source 删除黑名单；source 未指定则删该词全部。"""
+    clauses = ["keyword = ? COLLATE NOCASE"]
+    params: list = [keyword]
+    if source:
+        clauses.append("source = ?")
+        params.append(source)
+    sql = "DELETE FROM blacklist WHERE " + " AND ".join(clauses)
+    with _conn() as conn:
+        cur = conn.execute(sql, params)
+        return cur.rowcount
+
+
+def list_blacklist(source: Optional[str] = None) -> list[dict]:
+    with _conn() as conn:
+        if source:
+            rows = conn.execute(
+                """SELECT keyword, source, match_mode, enabled
+                   FROM blacklist WHERE source IS NULL OR source = ?
+                   ORDER BY created_at""",
+                (source,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT keyword, source, match_mode, enabled
+                   FROM blacklist ORDER BY created_at"""
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ── Feed history ───────────────────────────────────────────
+
+def upsert_feed_items(items: list[dict]) -> None:
+    if not items:
+        return
+    now = datetime.utcnow().isoformat()
+    rows = [
+        (it["post_key"], it["source"], it.get("title") or "", it.get("link") or "",
+         it.get("summary") or "", it.get("published") or "", now, now)
+        for it in items
+    ]
+    with _conn() as conn:
+        conn.executemany(
+            """INSERT INTO feed_items
+               (post_key, source, title, link, summary, published, first_seen, last_seen)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(post_key) DO UPDATE SET
+                 title=excluded.title, link=excluded.link, summary=excluded.summary,
+                 published=excluded.published, last_seen=excluded.last_seen""",
+            rows,
+        )
+        conn.commit()
+
+
+def recent_feed_items(limit: int = 30, exclude_key: Optional[str] = None) -> list[dict]:
+    sql = "SELECT post_key, source, title, link, summary, published, last_seen FROM feed_items"
+    params: list = []
+    if exclude_key:
+        sql += " WHERE post_key != ?"
+        params.append(exclude_key)
+    # 用 first_seen 而非 last_seen：后者每轮轮询都会被刷新，排序无意义
+    sql += " ORDER BY first_seen DESC LIMIT ?"
+    params.append(limit)
+    with _conn() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def backfill_feed_items_from_notifications(limit: int = 5000) -> int:
+    """把历史推送记录补进 feed_items，给 AI 行情提供更早的标题/价格。"""
+    with _conn() as conn:
+        rows = conn.execute(
+            """SELECT post_key, source, title, link, sent_at FROM notifications
+               ORDER BY id DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()
+        added = 0
+        for r in rows:
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO feed_items
+                   (post_key, source, title, link, summary, published, first_seen, last_seen)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (r["post_key"], r["source"], r["title"], r["link"], "", "", r["sent_at"], r["sent_at"]),
+            )
+            added += cur.rowcount
+        conn.commit()
+    return added
+
+
+def cleanup_old_feed_items(keep_days: int = 180) -> None:
+    cutoff = (datetime.utcnow() - timedelta(days=keep_days)).isoformat()
+    with _conn() as conn:
+        conn.execute("DELETE FROM feed_items WHERE last_seen < ?", (cutoff,))
+        conn.commit()
+
+
+# ── Seen posts ─────────────────────────────────────────────
+
+def is_seen(post_key: str) -> bool:
+    with _conn() as conn:
+        return (
+            conn.execute(
+                "SELECT 1 FROM seen_posts WHERE post_key = ?", (post_key,)
+            ).fetchone()
+            is not None
+        )
+
+
+def mark_seen(post_key: str) -> None:
+    with _conn() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO seen_posts (post_key, seen_at) VALUES (?, ?)",
+            (post_key, datetime.utcnow().isoformat()),
+        )
+        conn.commit()
+
+
+def mark_many_seen(post_keys: list[str]) -> None:
+    now = datetime.utcnow().isoformat()
+    with _conn() as conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO seen_posts (post_key, seen_at) VALUES (?, ?)",
+            [(k, now) for k in post_keys],
+        )
+        conn.commit()
+
+
+def cleanup_old_seen(keep_days: int = 7) -> None:
+    cutoff = (datetime.utcnow() - timedelta(days=keep_days)).isoformat()
+    with _conn() as conn:
+        conn.execute("DELETE FROM seen_posts WHERE seen_at < ?", (cutoff,))
+        conn.commit()
+
+
+# ── Notifications ──────────────────────────────────────────
+
+def log_notification(
+    post_key: str,
+    post_id: str,
+    source: str,
+    keyword: str,
+    title: str,
+    link: str,
+    category: str,
+    author: str,
+    status: str = "sent",
+    ai_used: bool = False,
+) -> None:
+    with _conn() as conn:
+        conn.execute(
+            """INSERT INTO notifications
+               (post_key, post_id, source, keyword, title, link, category,
+                author, status, ai_used, sent_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (post_key, post_id, source, keyword, title, link, category,
+             author, status, 1 if ai_used else 0, datetime.utcnow().isoformat()),
+        )
+        conn.commit()
+
+
+def get_history(limit: int = 10) -> list[dict]:
+    with _conn() as conn:
+        rows = conn.execute(
+            """SELECT post_id, source,
+                      GROUP_CONCAT(DISTINCT keyword) AS keywords,
+                      title, link, category, author,
+                      MIN(status) AS status,
+                      MAX(ai_used) AS ai_used,
+                      MAX(sent_at) AS sent_at
+               FROM notifications
+               GROUP BY post_key
+               ORDER BY sent_at DESC
+               LIMIT ?""",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def cleanup_old_notifications(keep_days: int = 30) -> None:
+    cutoff = (datetime.utcnow() - timedelta(days=keep_days)).isoformat()
+    with _conn() as conn:
+        conn.execute("DELETE FROM notifications WHERE sent_at < ?", (cutoff,))
+        conn.commit()
+
+
+# ── Settings ───────────────────────────────────────────────
+
+def get_setting(key: str) -> Optional[str]:
+    with _conn() as conn:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (key,)
+        ).fetchone()
+    return row["value"] if row else None
+
+
+def set_setting(key: str, value: str) -> None:
+    with _conn() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+            (key, value),
+        )
+        conn.commit()

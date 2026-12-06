@@ -1,0 +1,73 @@
+"""RSShub 入口：装配 storage、Telegram Application、轮询任务。"""
+import logging
+
+from telegram.ext import Application, CommandHandler
+
+import bot
+import config
+import storage
+
+
+def _setup_logging() -> None:
+    logging.basicConfig(
+        format="%(asctime)s  %(levelname)-8s  %(name)s — %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        level=logging.INFO,
+    )
+    for name in ("httpx", "httpcore", "apscheduler"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+def main() -> None:
+    _setup_logging()
+    log = logging.getLogger(__name__)
+
+    storage.init_db()
+    backfilled = storage.backfill_feed_items_from_notifications()
+    log.info("数据库就绪: %s（历史推送补入 %d 条）", config.DATABASE_PATH, backfilled)
+    log.info("订阅源: %s", ", ".join(f"{s['key']}({s['name']})" for s in config.SOURCES))
+    log.info("AI 分析: %s", "开启 (" + config.AI_MODEL + ")" if config.AI_ENABLED else "关闭")
+
+    app = (
+        Application.builder()
+        .token(config.TELEGRAM_BOT_TOKEN)
+        .connect_timeout(15)
+        .read_timeout(30)
+        .write_timeout(30)
+        .pool_timeout(10)
+        .get_updates_connect_timeout(15)
+        .get_updates_read_timeout(30)
+        .build()
+    )
+
+    app.add_handler(CommandHandler(["start", "help"], bot.cmd_start))
+    app.add_handler(CommandHandler("add", bot.cmd_add))
+    app.add_handler(CommandHandler("remove", bot.cmd_remove))
+    app.add_handler(CommandHandler("list", bot.cmd_list))
+    app.add_handler(CommandHandler("block", bot.cmd_block))
+    app.add_handler(CommandHandler("unblock", bot.cmd_unblock))
+    app.add_handler(CommandHandler("blocks", bot.cmd_blocks))
+    app.add_handler(CommandHandler("sources", bot.cmd_sources))
+    app.add_handler(CommandHandler("status", bot.cmd_status))
+    app.add_handler(CommandHandler("pause", bot.cmd_pause))
+    app.add_handler(CommandHandler("resume", bot.cmd_resume))
+    app.add_handler(CommandHandler("history", bot.cmd_history))
+    app.add_handler(CommandHandler("testhook", bot.cmd_testhook))
+    app.add_handler(CommandHandler("ai", bot.cmd_ai))
+    app.add_handler(CommandHandler("aitest", bot.cmd_aitest))
+    app.add_handler(CommandHandler("analyze", bot.cmd_analyze))
+    app.add_error_handler(bot.on_error)
+
+    app.job_queue.run_repeating(
+        bot.poll_rss,
+        interval=config.POLL_INTERVAL,
+        first=5,
+        name="rss_poll",
+    )
+
+    log.info("Bot 启动 — user_id=%d  间隔=%ds", config.ALLOWED_USER_ID, config.POLL_INTERVAL)
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()

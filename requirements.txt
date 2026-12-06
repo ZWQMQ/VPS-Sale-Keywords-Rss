@@ -1,0 +1,5 @@
+python-telegram-bot[job-queue]==21.10
+
+aiohttp==3.11.12
+feedparser==6.0.11
+python-dotenv==1.0.1

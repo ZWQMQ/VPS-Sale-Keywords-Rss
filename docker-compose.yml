@@ -1,0 +1,9 @@
+services:
+  rsshub:
+    build: .
+    image: rsshub:latest
+    container_name: rsshub
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/app/data
