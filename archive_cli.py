@@ -48,7 +48,11 @@ def cmd_archive(args: argparse.Namespace) -> int:
     if args.vacuum:
         conn = sqlite3.connect(config.POSTS_DB_PATH)
         try:
-            conn.execute("VACUUM")
+            try:
+                conn.execute("VACUUM")
+            except sqlite3.OperationalError as exc:
+                print(f"热库 VACUUM 失败（容器可能正在写库，请先停容器）: {exc}")
+                return 1
         finally:
             conn.close()
         print("热库 VACUUM 完成")

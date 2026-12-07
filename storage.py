@@ -295,10 +295,12 @@ def list_blacklist(source: Optional[str] = None) -> list[dict]:
 def upsert_feed_items(items: list[dict]) -> None:
     if not items:
         return
-    now = datetime.utcnow().isoformat()
+    now_dt = datetime.utcnow()
+    now = now_dt.isoformat()
+    stale = (now_dt - timedelta(seconds=config.FEED_LAST_SEEN_REFRESH_SECONDS)).isoformat()
     rows = [
         (it["post_key"], it["source"], it.get("title") or "", it.get("link") or "",
-         it.get("summary") or "", it.get("published") or "", now, now)
+         it.get("summary") or "", it.get("published") or "", now, now, stale)
         for it in items
     ]
     with _posts_conn() as conn:
@@ -308,7 +310,12 @@ def upsert_feed_items(items: list[dict]) -> None:
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(post_key) DO UPDATE SET
                  title=excluded.title, link=excluded.link, summary=excluded.summary,
-                 published=excluded.published, last_seen=excluded.last_seen""",
+                 published=excluded.published, last_seen=excluded.last_seen
+               WHERE feed_items.title IS NOT excluded.title
+                  OR feed_items.link IS NOT excluded.link
+                  OR feed_items.summary IS NOT excluded.summary
+                  OR feed_items.published IS NOT excluded.published
+                  OR feed_items.last_seen < ?""",
             rows,
         )
         conn.commit()
@@ -502,6 +509,11 @@ def cleanup_old_notifications(keep_days: int = 30) -> None:
     with _posts_conn() as conn:
         conn.execute("DELETE FROM notifications WHERE sent_at < ?", (cutoff,))
         conn.commit()
+
+
+def count_notifications() -> int:
+    with _posts_conn() as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0])
 
 
 def mark_notifications_ai(post_key: str) -> None:
