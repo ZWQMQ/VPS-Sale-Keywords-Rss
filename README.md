@@ -61,6 +61,7 @@ docker logs -f rsshub
 | `ARCHIVE_DIR` | `data/archive` | 归档目录，位于 `./data` 下会随 bind mount 持久化 |
 | `ARCHIVE_RETENTION` | `7m` | 归档保留：`7m` / `3y` / `180d` / `forever` |
 | `FEED_HOT_KEEP_DAYS` | 180 | 热库保留天数，需大于源 feed 窗口（LowEndTalk 约 95 天） |
+| `FEED_LAST_SEEN_REFRESH_SECONDS` | 3600 | 同一帖子 `last_seen` 刷新间隔，减少重复写入 |
 | `AI_HISTORY_DAYS` | 180 | AI 比价历史范围（天），`0` = 不限 |
 | `AI_HISTORY_MAX_ROWS` | 5000 | 单次历史查询上限 |
 
