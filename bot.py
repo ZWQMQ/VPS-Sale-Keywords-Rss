@@ -762,6 +762,23 @@ async def _send_source_recovery(context, src, count):
         logger.error("恢复通知 %s：webhook 失败 %s", name, exc)
 
 
+def _run_maintenance() -> None:
+    """每轮都跑一次的清理/归档；归档内部还会按小时节流。"""
+    storage.cleanup_old_seen(keep_days=config.SEEN_KEEP_DAYS)
+    storage.cleanup_old_notifications(keep_days=30)
+    if config.ARCHIVE_ENABLED:
+        stats = storage.archive_and_prune()
+        if stats.get("archived") or stats.get("purged"):
+            logger.info(
+                "归档: %d 条 → %s；清理过期文件 %s",
+                stats.get("archived", 0),
+                stats.get("months") or "-",
+                stats.get("purged") or "-",
+            )
+    else:
+        storage.cleanup_old_feed_items(keep_days=config.FEED_HOT_KEEP_DAYS)
+
+
 async def poll_rss(context: ContextTypes.DEFAULT_TYPE) -> None:
     """轮询入口：互斥保护，避免上一轮未结束时并发跑第二轮造成重复推送。"""
     global _poll_busy
@@ -773,6 +790,10 @@ async def poll_rss(context: ContextTypes.DEFAULT_TYPE) -> None:
         await _poll_once(context)
     finally:
         _poll_busy = False
+        try:
+            _run_maintenance()
+        except Exception as exc:
+            logger.error("维护任务失败: %s", exc)
 
 
 async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -921,33 +942,42 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     sent = 0
     if ai.is_enabled() and not config.AI_COMBINE_PUSH:
-        # 分开推送：先把所有原帖发出去，再逐条补 AI，避免 AI 慢拖住后面的原帖
+        # 分开推送：先把所有原帖发出去并落库，再逐条补 AI，避免 AI 慢拖住后面的原帖。
+        # 原帖先 mark_seen，即使 AI 阶段异常/重启也不会重复推送。
         pending: list[tuple] = []
         for post_key, post, kws in to_send:
             delivered = await _deliver_notification(context, post, kws, None)
             if delivered:
                 sent += 1
+            _record_delivery(post_key, post, kws, delivered, False)
             pending.append((post_key, post, kws, delivered))
             await asyncio.sleep(0.3)
 
         for post_key, post, kws, delivered in pending:
-            ai_text = None
-            ai_delivered = False
-            if delivered:
+            if not delivered:
+                continue
+            try:
                 post, ai_text = await _analyze_post(post)
-                if ai_text:
-                    ai_delivered = await _deliver_ai_notification(context, post, ai_text)
-                    if not ai_delivered:
-                        logger.warning("AI 分析已生成但分开推送失败: %s", post["title"][:40])
-            _record_delivery(
-                post_key, post, kws, delivered,
-                bool(ai_text and ai_delivered),
-            )
+            except Exception as exc:
+                # 原帖已推送成功，这里失败只丢 AI，不影响去重和下一轮
+                logger.error("AI 分析失败（原帖已推送）: %s", exc)
+                continue
+            if not ai_text:
+                continue
+            ai_delivered = await _deliver_ai_notification(context, post, ai_text)
+            if ai_delivered:
+                storage.mark_notifications_ai(post_key)
+            else:
+                logger.warning("AI 分析生成但分开推送失败: %s", post["title"][:40])
     else:
         for post_key, post, kws in to_send:
             ai_text = None
             if ai.is_enabled():
-                post, ai_text = await _analyze_post(post)
+                try:
+                    post, ai_text = await _analyze_post(post)
+                except Exception as exc:
+                    # AI 异常时回退为只推原帖，避免整条通知丢失
+                    logger.error("AI 分析失败，仅推送原帖: %s", exc)
             delivered = await _deliver_notification(context, post, kws, ai_text)
             if delivered:
                 sent += 1
@@ -994,20 +1024,3 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
                 )
 
     logger.info("轮询完成 — 推送 %d，汇总 %d", sent, len(overflow))
-    storage.cleanup_old_seen(keep_days=config.SEEN_KEEP_DAYS)
-    storage.cleanup_old_notifications(keep_days=30)
-    if config.ARCHIVE_ENABLED:
-        try:
-            stats = storage.archive_and_prune()
-        except Exception as exc:  # 归档失败不应影响下一轮推送
-            logger.error("归档失败: %s", exc)
-        else:
-            if stats.get("archived") or stats.get("purged"):
-                logger.info(
-                    "归档: %d 条 → %s；清理过期文件 %s",
-                    stats.get("archived", 0),
-                    stats.get("months") or "-",
-                    stats.get("purged") or "-",
-                )
-    else:
-        storage.cleanup_old_feed_items(keep_days=config.FEED_HOT_KEEP_DAYS)
