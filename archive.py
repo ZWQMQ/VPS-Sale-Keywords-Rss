@@ -263,6 +263,7 @@ def _promote_legacy(archive_dir: Path | str, month: str) -> None:
 
     conn = sqlite3.connect(str(new), timeout=10)
     try:
+        conn.executescript(DDL)
         conn.execute("ATTACH DATABASE ? AS legacy", (str(old),))
         conn.execute(
             "INSERT OR REPLACE INTO main.feed_items SELECT * FROM legacy.feed_items"
@@ -441,6 +442,7 @@ def query(
     """按时间范围查询热库 + 归档，按 post_key 去重（热库优先），时间倒序。"""
     db_path = Path(db_path or config.POSTS_DB_PATH)
     archive_dir = Path(archive_dir or config.ARCHIVE_DIR)
+    migrate_layout(archive_dir)
     start, end = range_bounds(since, until)
     limit = max(1, limit)
 
@@ -471,6 +473,7 @@ def count(
     """范围内条数（跨库按行相加；重复归档的帖子可能被计两次）。"""
     db_path = Path(db_path or config.POSTS_DB_PATH)
     archive_dir = Path(archive_dir or config.ARCHIVE_DIR)
+    migrate_layout(archive_dir)
     start, end = range_bounds(since, until)
 
     total = 0
@@ -521,6 +524,7 @@ def stats(
     """返回热库/归档的体积与行数，供 /status 或 CLI 使用。"""
     db_path = Path(db_path or config.POSTS_DB_PATH)
     archive_dir = Path(archive_dir or config.ARCHIVE_DIR)
+    migrate_layout(archive_dir)
 
     def _one(path: Path) -> dict:
         info = {"path": str(path), "exists": path.exists(), "bytes": 0, "rows": 0}
