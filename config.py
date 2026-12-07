@@ -38,8 +38,8 @@ ARCHIVE_ENABLED: bool = _bool("ARCHIVE_ENABLED", True)
 ARCHIVE_DIR: str = os.getenv("ARCHIVE_DIR", "data/archive")
 # 保留策略：7m / 3y / 180d / forever（0 也视为永久）
 ARCHIVE_RETENTION: str = os.getenv("ARCHIVE_RETENTION", "7m").strip()
-# 归档检查频率（秒），避免每 30 秒轮询都扫一遍
-ARCHIVE_INTERVAL_SECONDS: int = int(os.getenv("ARCHIVE_INTERVAL_SECONDS", "3600"))
+# 归档检查频率（秒），默认 86400 = 每天检查一次
+ARCHIVE_INTERVAL_SECONDS: int = int(os.getenv("ARCHIVE_INTERVAL_SECONDS", "86400"))
 ARCHIVE_BATCH_SIZE: int = int(os.getenv("ARCHIVE_BATCH_SIZE", "5000"))
 # 热库保留天数：必须长于任一源 feed 的窗口（LowEndTalk 当前约 95 天）
 FEED_HOT_KEEP_DAYS: int = int(os.getenv("FEED_HOT_KEEP_DAYS", str(SEEN_KEEP_DAYS)))
