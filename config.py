@@ -38,9 +38,35 @@ ARCHIVE_ENABLED: bool = _bool("ARCHIVE_ENABLED", True)
 ARCHIVE_DIR: str = os.getenv("ARCHIVE_DIR", "data/archive")
 # 保留策略：7m / 3y / 180d / forever（0 也视为永久）
 ARCHIVE_RETENTION: str = os.getenv("ARCHIVE_RETENTION", "7m").strip()
-# 归档检查频率（秒），默认 86400 = 每天检查一次
-ARCHIVE_INTERVAL_SECONDS: int = int(os.getenv("ARCHIVE_INTERVAL_SECONDS", "86400"))
+# 归档检查频率：hourly / daily / weekly / monthly（按自然月），或直接填秒数
+ARCHIVE_SCHEDULE_RAW: str = os.getenv("ARCHIVE_SCHEDULE", "").strip().lower()
+
+
+def _resolve_archive_schedule(raw: str) -> tuple[str, int]:
+    """把 ARCHIVE_SCHEDULE 解析成 (模式, 秒数)；monthly 用 0 表示按自然月判断。"""
+    raw = (raw or "").strip().lower()
+    try:
+        fallback = int(os.getenv("ARCHIVE_INTERVAL_SECONDS", "86400") or 86400)
+    except ValueError:
+        fallback = 86400
+    fallback = max(1, fallback)
+    if not raw:
+        return ("interval", fallback)
+    preset = {"hourly": 3600, "daily": 86400, "weekly": 604800}
+    if raw in preset:
+        return (raw, preset[raw])
+    if raw in ("monthly", "month"):
+        return ("monthly", 0)
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if digits:
+        return ("interval", max(1, int(digits)))
+    return ("interval", fallback)
+
+
+ARCHIVE_SCHEDULE, ARCHIVE_INTERVAL_SECONDS = _resolve_archive_schedule(ARCHIVE_SCHEDULE_RAW)
 ARCHIVE_BATCH_SIZE: int = int(os.getenv("ARCHIVE_BATCH_SIZE", "5000"))
+# 常规清理（seen_posts / notifications）的执行间隔：避免每轮轮询都写库
+MAINTENANCE_INTERVAL_SECONDS: int = int(os.getenv("MAINTENANCE_INTERVAL_SECONDS", "3600"))
 # 热库保留天数：必须长于任一源 feed 的窗口（LowEndTalk 当前约 95 天）
 FEED_HOT_KEEP_DAYS: int = int(os.getenv("FEED_HOT_KEEP_DAYS", str(SEEN_KEEP_DAYS)))
 # 同一帖子 last_seen 的刷新间隔（秒）：避免每轮都重写全部 feed 行
