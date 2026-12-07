@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Optional
 
+import archive
 import config
 
 
@@ -80,6 +81,7 @@ def init_db() -> None:
             );
 
             CREATE INDEX IF NOT EXISTS idx_feed_items_last_seen ON feed_items(last_seen);
+            CREATE INDEX IF NOT EXISTS idx_feed_items_first_seen ON feed_items(first_seen);
 
             CREATE TABLE IF NOT EXISTS blacklist (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -301,10 +303,69 @@ def backfill_feed_items_from_notifications(limit: int = 5000) -> int:
 
 
 def cleanup_old_feed_items(keep_days: int = 180) -> None:
+    """旧接口：直接删除。归档开启时不使用，保留给回滚场景。"""
     cutoff = (datetime.utcnow() - timedelta(days=keep_days)).isoformat()
     with _conn() as conn:
         conn.execute("DELETE FROM feed_items WHERE last_seen < ?", (cutoff,))
         conn.commit()
+
+
+def archive_and_prune(force: bool = False) -> dict:
+    """把超窗条目搬进按月归档，并清理过期归档。按 ARCHIVE_INTERVAL_SECONDS 节流。
+
+    返回 {"archived": N, "months": {...}, "purged": ["YYYY-MM", ...]}。
+    归档关闭时返回空 dict，调用方应回退到 cleanup_old_feed_items。
+    """
+    if not config.ARCHIVE_ENABLED:
+        return {}
+
+    now = datetime.utcnow()
+    if not force:
+        last = get_setting("archive:last_run")
+        if last:
+            try:
+                elapsed = (now - datetime.fromisoformat(last)).total_seconds()
+                if elapsed < config.ARCHIVE_INTERVAL_SECONDS:
+                    return {}
+            except ValueError:
+                pass
+
+    result = archive.archive_pending()
+    retention = archive.parse_retention(config.ARCHIVE_RETENTION)
+    result["purged"] = archive.purge_expired(retention=retention, now=now)
+    set_setting("archive:last_run", now.isoformat())
+    return result
+
+
+def query_feed_items(
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+    source: Optional[str] = None,
+    tokens: Optional[list[str]] = None,
+    limit: int = 100,
+) -> list[dict]:
+    """按时间范围查热库 + 归档；tokens 会在标题/摘要里做包含匹配。"""
+    if not config.ARCHIVE_ENABLED:
+        # 归档关闭时只查热库，保持行为可预期
+        return archive.query(
+            since=since, until=until, source=source, tokens=tokens,
+            limit=limit, include_archives=False,
+        )
+    return archive.query(
+        since=since, until=until, source=source, tokens=tokens, limit=limit
+    )
+
+
+def count_feed_items(
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+    source: Optional[str] = None,
+) -> int:
+    return archive.count(since=since, until=until, source=source)
+
+
+def feed_archive_stats() -> dict:
+    return archive.stats()
 
 
 # ── Seen posts ─────────────────────────────────────────────
