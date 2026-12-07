@@ -96,6 +96,56 @@ def _strip_boilerplate(text: str) -> str:
     return head
 
 
+_MARKET_MARK = "【行情】"
+_URL_RE = re.compile(r"https?://[^\s，,；;、）)】]+")
+_LINE_TAIL_PUNCT = "。．.！!？?；;，,、"
+
+
+def _strip_line_tail(line: str) -> str:
+    return line.rstrip().rstrip(_LINE_TAIL_PUNCT).rstrip()
+
+
+def _layout_market(text: str) -> str:
+    """行情多条分行：每条行情独占一行，行尾不留标点。"""
+    if _MARKET_MARK not in text:
+        return text
+    idx = text.find(_MARKET_MARK)
+    head = text[: idx + len(_MARKET_MARK)]
+    body = text[idx + len(_MARKET_MARK) :]
+    items: list[str] = []
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        urls = list(_URL_RE.finditer(line))
+        if len(urls) < 2:
+            items.append(_strip_line_tail(line))
+            continue
+        start = 0
+        for i, match in enumerate(urls):
+            end = match.end() if i < len(urls) - 1 else len(line)
+            seg = _strip_line_tail(line[start:end])
+            if seg:
+                items.append(seg)
+            start = match.end()
+            while start < len(line) and line[start] in "；;，,、|｜ ":
+                start += 1
+        tail = _strip_line_tail(line[start:]) if start < len(line) else ""
+        if tail:
+            items.append(tail)
+    if not items:
+        return head
+    out = head + items[0]
+    if len(items) > 1:
+        out += chr(10) + chr(10).join(items[1:])
+    return out
+
+
+def _strip_tail_punct(text: str) -> str:
+    """整段结尾不留标点。"""
+    return text.rstrip().rstrip(_LINE_TAIL_PUNCT).rstrip()
+
+
 _POST_EXPIRY_RE = re.compile(r"((到期日?|下次续费|续费日).{0,16}?20\d{2}|20\d{2}.{0,10}?(到期日|到期))")
 _AI_EXPIRY_RE = re.compile(r"(到期日|到期)[：:]\s*(20\d{2}[-/年]\d{1,2}[-/月]\d{1,2}日?)")
 
@@ -360,6 +410,8 @@ async def analyze(post: dict, history: str = "") -> Optional[str]:
             content = _strip_fx_note(content)
             content = _mark_inferred_expiry(content, post)
             content = _strip_boilerplate(content)
+            content = _layout_market(content)
+            content = _strip_tail_punct(content)
             if not content:
                 return None
             limit = config.AI_MAX_BYTES
