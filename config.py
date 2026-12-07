@@ -43,6 +43,8 @@ ARCHIVE_INTERVAL_SECONDS: int = int(os.getenv("ARCHIVE_INTERVAL_SECONDS", "3600"
 ARCHIVE_BATCH_SIZE: int = int(os.getenv("ARCHIVE_BATCH_SIZE", "5000"))
 # 热库保留天数：必须长于任一源 feed 的窗口（LowEndTalk 当前约 95 天）
 FEED_HOT_KEEP_DAYS: int = int(os.getenv("FEED_HOT_KEEP_DAYS", str(SEEN_KEEP_DAYS)))
+# 同一帖子 last_seen 的刷新间隔（秒）：避免每轮都重写全部 feed 行
+FEED_LAST_SEEN_REFRESH_SECONDS: int = int(os.getenv("FEED_LAST_SEEN_REFRESH_SECONDS", "3600"))
 
 SUMMARY_ENABLED: bool = _bool("SUMMARY_ENABLED", True)
 SUMMARY_MAX_CHARS: int = int(os.getenv("SUMMARY_MAX_CHARS", "200"))
