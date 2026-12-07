@@ -28,6 +28,7 @@
 - AI 推送方式可配置：默认与原帖合并；关闭后先推原帖，再单独推 AI 分析
 - 结构化行情历史：`feed_items` 保存每次拉到的标题与摘要（含未命中），供后续比价
 - 按月归档：热库只留近期数据，历史条目按 `first_seen` 月份写入 `data/archive/YYYY/MM/feed_items.db`；可配置保留 7 个月、3 年或永久
+- 可选的归档频率：`hourly` / `daily` / `weekly` / `monthly`（自然月）或自定义秒数
 - 范围查询：`/range` 和 `archive_cli.py` 可按时间范围查热库 + 归档；AI 比价历史也可单独限定天数
 - 数据库拆分：配置库（关键词/黑名单/设置）与帖子库（feed_items/seen/notifications）分开，备份和归档互不影响
 - 推送失败重试、单轮条数上限、溢出汇总
@@ -64,7 +65,9 @@ docker logs -f rsshub
 | `ARCHIVE_RETENTION` | `7m` | 归档保留：`7m` / `3y` / `180d` / `forever` |
 | `FEED_HOT_KEEP_DAYS` | 180 | 热库保留天数，需大于源 feed 窗口（LowEndTalk 约 95 天） |
 | `FEED_LAST_SEEN_REFRESH_SECONDS` | 3600 | 同一帖子 `last_seen` 刷新间隔，减少重复写入 |
-| `ARCHIVE_INTERVAL_SECONDS` | 86400 | 归档检查间隔（秒），86400 = 每天一次 |
+| `ARCHIVE_SCHEDULE` | daily | 归档频率：`hourly` / `daily` / `weekly` / `monthly`（按自然月），也可直接写秒数 |
+| `ARCHIVE_INTERVAL_SECONDS` | 86400 | 未设 `ARCHIVE_SCHEDULE` 时的兜底间隔（秒） |
+| `MAINTENANCE_INTERVAL_SECONDS` | 3600 | 常规清理（seen_posts / notifications）执行间隔（秒），避免每轮轮询都写库 |
 | `AI_HISTORY_DAYS` | 180 | AI 比价历史范围（天），`0` = 不限 |
 | `AI_HISTORY_MAX_ROWS` | 5000 | 单次历史查询上限 |
 
@@ -122,8 +125,10 @@ python archive_cli.py query --from 2026-01 --to 2026-03 --source nodeseek --limi
 python archive_cli.py query --from 2026-01 --to 2026-06 --tokens halo,wawo
 ```
 
-归档任务默认每天检查一次（`ARCHIVE_INTERVAL_SECONDS=86400`），在每轮轮询结束后触发，
-不需要额外 cron。AI 分析用的历史由 `AI_HISTORY_DAYS` 限定，并会同时查询热库和范围内的归档。
+归档频率由 `ARCHIVE_SCHEDULE` 控制：`hourly` / `daily` / `weekly` / `monthly`，也可以直接写秒数
+（如 `21600` = 6 小时）。`monthly` 按自然月判断——本月跑过一次就不再跑，不会因为“30 天”而漂移。
+检查在每轮轮询结束后触发，不需要额外 cron。AI 分析用的历史由 `AI_HISTORY_DAYS` 限定，
+并会同时查询热库和范围内的归档。
 
 ### 从单库拆分
 
