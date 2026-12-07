@@ -160,10 +160,10 @@ class ArchiveTest(unittest.TestCase):
         rows = archive.query("2025-01", "2025-01", db_path=self.db, archive_dir=self.archives)
         self.assertEqual([r["post_key"] for r in rows], ["old"])
 
-        moved = archive.migrate_layout(self.archives)
-        self.assertEqual(moved, ["2025-01"])
+        # 查询本身会顺带完成布局迁移
         self.assertFalse(legacy.exists())
         self.assertTrue(archive.archive_path(self.archives, "2025-01").exists())
+        self.assertEqual(archive.migrate_layout(self.archives), [])
 
         rows = archive.query("2025-01", "2025-01", db_path=self.db, archive_dir=self.archives)
         self.assertEqual([r["post_key"] for r in rows], ["old"])
