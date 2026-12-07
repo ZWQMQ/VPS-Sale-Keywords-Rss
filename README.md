@@ -1,6 +1,6 @@
 # VPS-Sale-Keywords-Rss
 
-多源 RSS 关键词监控 + AI 行情分析工具。盯 VPS / 主机交易帖，命中关键词后推送 Telegram（可选企业微信 webhook），并让模型补充同款行情。
+多源 RSS 关键词监控 + AI 行情分析工具。 VPS / 主机交易帖，命中关键词后推送 Telegram，可选企业微信 webhook。
 
 ## 监控源
 
@@ -12,11 +12,11 @@
 | LowEndTalk | `Service Transfers` 分区 |
 | NodeLoc | `n/trade` 节点 |
 
-所有源统一锁定交易分區，非交易条目直接丢弃。
+所有源统一锁定交易分区，非交易条目直接丢弃。
 
 ## 功能
 
-- 关键词过滤（支持按源限定、正则模式）
+- 关键词过滤（支持按源限定、正则模式、不区分大小写）
 - 黑名单：命中即跳过，可按源限定，优先于关键词匹配
 - AI 两段分析：概况 / 行情
   - 行情优先在 NodeSeek 站内搜索同款，其次 LowEndTalk，再回退本地历史库
@@ -29,7 +29,7 @@
 ## 快速开始
 
 ```bash
-cp .env.example .env   # 填入 Bot Token、AI Key
+cp .env.example .env   # 填入 Bot Token、AI Key、Telegram ID
 docker compose up -d --build
 docker logs -f rsshub
 ```
@@ -53,12 +53,12 @@ docker logs -f rsshub
 ## 命令
 
 ```
-【关键词】决定推什么
+【关键词】
 /add <词> [源]        添加关键词，不写源则对所有源生效
 /remove <词> [源]     删除关键词
 /list                 列出关键词规则
 
-【黑名单】决定永不推什么
+【黑名单】
 /block <词> [源]      命中即跳过，优先于关键词匹配
 /unblock <词> [源]    移出黑名单
 /blocks               列出黑名单
@@ -95,7 +95,3 @@ storage.py  SQLite 存储
 webhook.py  企业微信/通用 webhook 转发
 ```
 
-## 说明
-
-- `.env` 不入库，参考 `.env.example`
-- `data/` 不入库（含 SQLite 数据库）
