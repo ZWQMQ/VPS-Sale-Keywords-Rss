@@ -152,6 +152,80 @@ def _premium_hint(post: dict) -> str:
             f"出售价 = 剩余价值 + {n}，且溢价就是 {n}。")
 
 
+_EXPIRY_MDY_RE = re.compile(
+    r"(?:下次到期日?|到期日?|下次续费日?|续费日?)[：:\s]*"
+    r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})"
+)
+_EXPIRY_YMD_RE = re.compile(
+    r"(?:下次到期日?|到期日?|下次续费日?|续费日?)[：:\s]*"
+    r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})"
+)
+_RENEW_ANNUAL_RE = re.compile(
+    r"(?:循环)?(?:年缴|年付|续费价?|续费)[^0-9]{0,8}"
+    r"(?:[$￥]\s*)?(\d+(?:\.\d+)?)\s*(美元|刀|USD|元|￥)?",
+    re.IGNORECASE,
+)
+_FX_USD_CNY_RE = re.compile(r"1\s*USD\s*[≈=~]\s*([\d.]+)\s*CNY", re.IGNORECASE)
+
+
+def _parse_expiry(text: str) -> Optional[datetime]:
+    for regex, order in ((_EXPIRY_MDY_RE, "mdy"), (_EXPIRY_YMD_RE, "ymd")):
+        m = regex.search(text)
+        if not m:
+            continue
+        try:
+            if order == "mdy":
+                month, day, year = (int(x) for x in m.groups())
+            else:
+                year, month, day = (int(x) for x in m.groups())
+            return datetime(year, month, day)
+        except ValueError:
+            continue
+    return None
+
+
+def _remaining_hint(post: dict, today: str, fx: str) -> str:
+    """给模型一条确定性的到期日/剩余价值提示，避免把 2027 当成 2026 计算。"""
+    text = " ".join(
+        str(x or "") for x in (post.get("title"), post.get("summary"), post.get("content"))
+    )
+    expiry = _parse_expiry(text)
+    renew = _RENEW_ANNUAL_RE.search(text)
+    if not expiry or not renew:
+        return ""
+    if (renew.group(2) or "").lower() in ("元", "￥"):
+        return ""
+    try:
+        current = datetime.strptime(today, "%Y-%m-%d")
+        price = float(renew.group(1))
+    except ValueError:
+        return ""
+
+    days = (expiry - current).days
+    if price <= 0:
+        return ""
+    if days < 0:
+        return f"确定性提示：帖子写明的到期日 {expiry:%Y-%m-%d} 已经过去，剩余价值应按 0 处理。"
+
+    usd = price * days / 365
+    fx_match = _FX_USD_CNY_RE.search(fx or "")
+    if fx_match:
+        try:
+            cny = usd * float(fx_match.group(1))
+            cny_text = f"，按当前汇率约 ￥{cny:.2f}"
+        except ValueError:
+            cny_text = ""
+    else:
+        cny_text = ""
+    note = "（剩余天数超过一个计费周期，剩余价值可以高于一期续费价）" if days > 365 else ""
+    return (
+        f"确定性提示：帖子写明到期日 {expiry:%Y-%m-%d}，当前日期 {today}，剩余 {days} 天；"
+        f"计费周期 365 天/年，续费价 {price:g} USD/年。"
+        f"剩余价值 = {price:g} × {days} ÷ 365 = {usd:.2f} USD{cny_text}{note}。"
+        f"到期年份是 {expiry.year}，不要按其他年份折算，也不要把年份改错。"
+    )
+
+
 _BRANDS = ("绿云","搬瓦工","腾讯云","阿里云","华为云","谷歌云","甲骨文","亚马逊","火山引擎",
            "hosthatch","racknerd","colocrossing","cloudcone","v.ps","akile","wawo","tamago",
            "dartnode","bytevirt","dmit","pqs","zouter","bero","nobrand","nnb","halo","ovh","hetzner")
@@ -209,7 +283,7 @@ def _build_user_prompt(post: dict, fx: str, today: str, history: str = "") -> st
         today=today,
         history=history or "无",
     )
-    for hint in (_premium_hint(post), _search_hint(post)):
+    for hint in (_premium_hint(post), _remaining_hint(post, today, fx), _search_hint(post)):
         if hint:
             prompt += chr(10) + hint
     return prompt
