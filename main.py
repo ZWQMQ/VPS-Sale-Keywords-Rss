@@ -3,6 +3,7 @@ import logging
 
 from telegram.ext import Application, CommandHandler
 
+import archive
 import bot
 import config
 import storage
@@ -24,7 +25,14 @@ def main() -> None:
 
     storage.init_db()
     backfilled = storage.backfill_feed_items_from_notifications()
+    retention = archive.parse_retention(config.ARCHIVE_RETENTION)
     log.info("数据库就绪: %s（历史推送补入 %d 条）", config.DATABASE_PATH, backfilled)
+    log.info(
+        "归档: %s，热库存 %d 天，保留 %s",
+        config.ARCHIVE_DIR if config.ARCHIVE_ENABLED else "关闭",
+        config.FEED_HOT_KEEP_DAYS,
+        "永久" if retention.forever else config.ARCHIVE_RETENTION,
+    )
     log.info("订阅源: %s", ", ".join(f"{s['key']}({s['name']})" for s in config.SOURCES))
     log.info("AI 分析: %s", "开启 (" + config.AI_MODEL + ")" if config.AI_ENABLED else "关闭")
 
@@ -52,6 +60,7 @@ def main() -> None:
     app.add_handler(CommandHandler("pause", bot.cmd_pause))
     app.add_handler(CommandHandler("resume", bot.cmd_resume))
     app.add_handler(CommandHandler("history", bot.cmd_history))
+    app.add_handler(CommandHandler("range", bot.cmd_range))
     app.add_handler(CommandHandler("testhook", bot.cmd_testhook))
     app.add_handler(CommandHandler("ai", bot.cmd_ai))
     app.add_handler(CommandHandler("aitest", bot.cmd_aitest))
