@@ -274,8 +274,9 @@ def matches(title: str, keyword: str, match_mode: str = "substring") -> bool:
             return False
     hay = (title or "").lower()
     kw = (keyword or "").lower()
-    # 短纯英文关键词（rn/ccs/cdt 等）容易命中单词内部，要求词边界
-    if kw.isascii() and kw.isalpha() and len(kw) <= 4:
+    # 短纯英文关键词（rn/ccs/cdt 等，≤3 位）容易命中单词内部，要求词边界；
+    # 4 位品牌词（halo/wawo）按包含匹配，避免漏掉 halocloud、wawo59
+    if kw.isascii() and kw.isalpha() and len(kw) <= 3:
         return re.search(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", hay) is not None
     return kw in hay
 
