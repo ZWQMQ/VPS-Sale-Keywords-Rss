@@ -1,9 +1,17 @@
-"""SQLite 存储：关键词（含源维度）、已见帖子、通知历史、设置。"""
+"""SQLite 存储：配置库（关键词/黑名单/设置）+ 帖子库（feed_items/seen/notifications）。
+
+两个库分开是因为写入特征不同：
+- 配置库很小，命令触发写入，适合频繁备份；
+- 帖子库持续增长，单独归档/清理/迁移，不拖累配置读写。
+
+通过 `DATABASE_PATH`（配置）和 `POSTS_DB_PATH`（帖子）配置。
+"""
 from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Optional
 
 import archive
@@ -12,11 +20,7 @@ import config
 
 @contextmanager
 def _conn():
-    """每次操作开新连接，退出时提交并关闭。
-
-    sqlite3 的 `with conn:` 只提交事务、不关连接，
-    高频轮询下会持续泄漏 fd，最终 Too many open files。
-    """
+    """配置库连接：关键词、黑名单、运行设置。"""
     conn = sqlite3.connect(config.DATABASE_PATH)
     conn.row_factory = sqlite3.Row
     try:
@@ -29,7 +33,28 @@ def _conn():
         conn.close()
 
 
+@contextmanager
+def _posts_conn():
+    """帖子库连接：feed_items、seen_posts、notifications。"""
+    conn = sqlite3.connect(config.POSTS_DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def init_db() -> None:
+    if Path(config.DATABASE_PATH).resolve() == Path(config.POSTS_DB_PATH).resolve():
+        raise ValueError("DATABASE_PATH 与 POSTS_DB_PATH 不能是同一个文件")
+
+    Path(config.DATABASE_PATH).parent.mkdir(parents=True, exist_ok=True)
+    Path(config.POSTS_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+
     with _conn() as conn:
         conn.executescript(
             """
@@ -44,6 +69,27 @@ def init_db() -> None:
                 UNIQUE(keyword, source, category)
             );
 
+            CREATE TABLE IF NOT EXISTS blacklist (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                keyword    TEXT NOT NULL,
+                source     TEXT,          -- NULL = 所有源
+                match_mode TEXT NOT NULL DEFAULT 'substring',
+                enabled    INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                UNIQUE(keyword, source)
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """
+        )
+        conn.commit()
+
+    with _posts_conn() as conn:
+        conn.executescript(
+            """
             CREATE TABLE IF NOT EXISTS seen_posts (
                 post_key TEXT PRIMARY KEY,   -- "<source>:<post_id>"
                 seen_at  TEXT NOT NULL
@@ -64,11 +110,6 @@ def init_db() -> None:
                 sent_at  TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS settings (
-                key   TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-
             CREATE TABLE IF NOT EXISTS feed_items (
                 post_key   TEXT PRIMARY KEY,
                 source     TEXT NOT NULL,
@@ -82,22 +123,14 @@ def init_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_feed_items_last_seen ON feed_items(last_seen);
             CREATE INDEX IF NOT EXISTS idx_feed_items_first_seen ON feed_items(first_seen);
-
-            CREATE TABLE IF NOT EXISTS blacklist (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                keyword    TEXT NOT NULL,
-                source     TEXT,          -- NULL = 所有源
-                match_mode TEXT NOT NULL DEFAULT 'substring',
-                enabled    INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL,
-                UNIQUE(keyword, source)
-            );
+            CREATE INDEX IF NOT EXISTS idx_seen_posts_seen_at ON seen_posts(seen_at);
+            CREATE INDEX IF NOT EXISTS idx_notifications_sent_at ON notifications(sent_at);
             """
         )
         conn.commit()
 
 
-# ── Keywords ──────────────────────────────────────────────
+# ── Keywords（配置库） ────────────────────────────────────
 
 def add_keyword(
     keyword: str,
@@ -181,7 +214,7 @@ def set_keyword_enabled(keyword: str, enabled: bool, source: Optional[str] = Non
         return cur.rowcount
 
 
-# ── Blacklist ────────────────────────────────────────────
+# ── Blacklist（配置库） ──────────────────────────────────
 
 def add_blacklist(
     keyword: str,
@@ -243,7 +276,7 @@ def list_blacklist(source: Optional[str] = None) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-# ── Feed history ───────────────────────────────────────────
+# ── Feed history（帖子库） ────────────────────────────────
 
 def upsert_feed_items(items: list[dict]) -> None:
     if not items:
@@ -254,7 +287,7 @@ def upsert_feed_items(items: list[dict]) -> None:
          it.get("summary") or "", it.get("published") or "", now, now)
         for it in items
     ]
-    with _conn() as conn:
+    with _posts_conn() as conn:
         conn.executemany(
             """INSERT INTO feed_items
                (post_key, source, title, link, summary, published, first_seen, last_seen)
@@ -276,14 +309,14 @@ def recent_feed_items(limit: int = 30, exclude_key: Optional[str] = None) -> lis
     # 用 first_seen 而非 last_seen：后者每轮轮询都会被刷新，排序无意义
     sql += " ORDER BY first_seen DESC LIMIT ?"
     params.append(limit)
-    with _conn() as conn:
+    with _posts_conn() as conn:
         rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
 
 
 def backfill_feed_items_from_notifications(limit: int = 5000) -> int:
     """把历史推送记录补进 feed_items，给 AI 行情提供更早的标题/价格。"""
-    with _conn() as conn:
+    with _posts_conn() as conn:
         rows = conn.execute(
             """SELECT post_key, source, title, link, sent_at FROM notifications
                ORDER BY id DESC LIMIT ?""",
@@ -305,7 +338,7 @@ def backfill_feed_items_from_notifications(limit: int = 5000) -> int:
 def cleanup_old_feed_items(keep_days: int = 180) -> None:
     """旧接口：直接删除。归档开启时不使用，保留给回滚场景。"""
     cutoff = (datetime.utcnow() - timedelta(days=keep_days)).isoformat()
-    with _conn() as conn:
+    with _posts_conn() as conn:
         conn.execute("DELETE FROM feed_items WHERE last_seen < ?", (cutoff,))
         conn.commit()
 
@@ -330,7 +363,7 @@ def archive_and_prune(force: bool = False) -> dict:
             except ValueError:
                 pass
 
-    result = archive.archive_pending()
+    result = archive.archive_pending(db_path=config.POSTS_DB_PATH)
     retention = archive.parse_retention(config.ARCHIVE_RETENTION)
     result["purged"] = archive.purge_expired(retention=retention, now=now)
     set_setting("archive:last_run", now.isoformat())
@@ -368,10 +401,10 @@ def feed_archive_stats() -> dict:
     return archive.stats()
 
 
-# ── Seen posts ─────────────────────────────────────────────
+# ── Seen posts（帖子库） ─────────────────────────────────
 
 def is_seen(post_key: str) -> bool:
-    with _conn() as conn:
+    with _posts_conn() as conn:
         return (
             conn.execute(
                 "SELECT 1 FROM seen_posts WHERE post_key = ?", (post_key,)
@@ -381,7 +414,7 @@ def is_seen(post_key: str) -> bool:
 
 
 def mark_seen(post_key: str) -> None:
-    with _conn() as conn:
+    with _posts_conn() as conn:
         conn.execute(
             "INSERT OR IGNORE INTO seen_posts (post_key, seen_at) VALUES (?, ?)",
             (post_key, datetime.utcnow().isoformat()),
@@ -391,7 +424,7 @@ def mark_seen(post_key: str) -> None:
 
 def mark_many_seen(post_keys: list[str]) -> None:
     now = datetime.utcnow().isoformat()
-    with _conn() as conn:
+    with _posts_conn() as conn:
         conn.executemany(
             "INSERT OR IGNORE INTO seen_posts (post_key, seen_at) VALUES (?, ?)",
             [(k, now) for k in post_keys],
@@ -401,12 +434,12 @@ def mark_many_seen(post_keys: list[str]) -> None:
 
 def cleanup_old_seen(keep_days: int = 7) -> None:
     cutoff = (datetime.utcnow() - timedelta(days=keep_days)).isoformat()
-    with _conn() as conn:
+    with _posts_conn() as conn:
         conn.execute("DELETE FROM seen_posts WHERE seen_at < ?", (cutoff,))
         conn.commit()
 
 
-# ── Notifications ──────────────────────────────────────────
+# ── Notifications（帖子库） ──────────────────────────────
 
 def log_notification(
     post_key: str,
@@ -420,7 +453,7 @@ def log_notification(
     status: str = "sent",
     ai_used: bool = False,
 ) -> None:
-    with _conn() as conn:
+    with _posts_conn() as conn:
         conn.execute(
             """INSERT INTO notifications
                (post_key, post_id, source, keyword, title, link, category,
@@ -433,7 +466,7 @@ def log_notification(
 
 
 def get_history(limit: int = 10) -> list[dict]:
-    with _conn() as conn:
+    with _posts_conn() as conn:
         rows = conn.execute(
             """SELECT post_id, source,
                       GROUP_CONCAT(DISTINCT keyword) AS keywords,
@@ -452,12 +485,12 @@ def get_history(limit: int = 10) -> list[dict]:
 
 def cleanup_old_notifications(keep_days: int = 30) -> None:
     cutoff = (datetime.utcnow() - timedelta(days=keep_days)).isoformat()
-    with _conn() as conn:
+    with _posts_conn() as conn:
         conn.execute("DELETE FROM notifications WHERE sent_at < ?", (cutoff,))
         conn.commit()
 
 
-# ── Settings ───────────────────────────────────────────────
+# ── Settings（配置库） ───────────────────────────────────
 
 def get_setting(key: str) -> Optional[str]:
     with _conn() as conn:
