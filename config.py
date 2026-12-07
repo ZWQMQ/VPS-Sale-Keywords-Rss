@@ -29,7 +29,7 @@ SEEN_KEEP_DAYS: int = int(os.getenv("SEEN_KEEP_DAYS", "180"))
 # 推送失败最多重试几次（每次轮询算一次），超过后放弃并标已见
 PUSH_MAX_RETRIES: int = int(os.getenv("PUSH_MAX_RETRIES", "3"))
 
-# ── 归档 ───────────────────────────────────────────
+# ── 归档 ─────────────────────────────────────────────────
 # 热库只保留近期数据；last_seen 超窗的条目按月搬进 ARCHIVE_DIR
 ARCHIVE_ENABLED: bool = _bool("ARCHIVE_ENABLED", True)
 ARCHIVE_DIR: str = os.getenv("ARCHIVE_DIR", "data/archive")
@@ -44,7 +44,7 @@ FEED_HOT_KEEP_DAYS: int = int(os.getenv("FEED_HOT_KEEP_DAYS", str(SEEN_KEEP_DAYS
 SUMMARY_ENABLED: bool = _bool("SUMMARY_ENABLED", True)
 SUMMARY_MAX_CHARS: int = int(os.getenv("SUMMARY_MAX_CHARS", "200"))
 
-# ── 订阅源 ─────────────────────────────────────────────────
+# ── 订阅源 ───────────────────────────────────────────────
 # category_param: 该源是否支持 ?category=xxx 参数分开拉取
 DEFAULT_SOURCES: list[dict[str, Any]] = [
     {
@@ -138,6 +138,8 @@ AI_MAX_TOKENS: int = int(os.getenv("AI_MAX_TOKENS", "900"))
 AI_TEMPERATURE: float = float(os.getenv("AI_TEMPERATURE", "0.3"))
 # AI 分析失败时是否仍然推送原通知（强烈建议 true）
 AI_FALLBACK_NOTIFY: bool = _bool("AI_FALLBACK_NOTIFY", True)
+# AI 分析是否与原帖合并推送；关闭则先推原帖，再单独推 AI 分析
+AI_COMBINE_PUSH: bool = _bool("AI_COMBINE_PUSH", True)
 
 # 服务端内置联网搜索（provider 侧执行，无需外部搜索 API）
 AI_WEB_SEARCH: bool = _bool("AI_WEB_SEARCH", True)
