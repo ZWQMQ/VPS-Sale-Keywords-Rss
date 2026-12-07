@@ -554,7 +554,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     kws = storage.list_keywords()
     enabled = [k for k in kws if k["enabled"]]
     paused = storage.get_setting("paused") == "true"
-    history = storage.get_history(limit=1000)
+    history_count = storage.count_notifications()
     ai_state = f"✅ {config.AI_MODEL}" if ai.is_enabled() else "❌ 未启用"
     try:
         info = storage.feed_archive_stats()
@@ -571,7 +571,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"轮询：{config.POLL_INTERVAL}s\n"
         f"订阅源：{len([s for s in config.SOURCES if s.get('enabled')])} 个\n"
         f"关键词：{len(enabled)}/{len(kws)} 启用\n"
-        f"通知历史：{len(history)} 条\n"
+        f"通知历史：{history_count} 条\n"
         f"{archive_line}"
         f"AI：{_esc(ai_state)}",
         parse_mode=ParseMode.HTML,
@@ -650,7 +650,7 @@ async def cmd_range(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     lines = [
         f"<b>{_esc(since)} ~ {_esc(until)}</b>（UTC）",
-        f"共 {total} 条，显示前 {len(rows)} 条",
+        f"约 {total} 条，显示前 {len(rows)} 条",
     ]
     for r in rows:
         lines.append(
