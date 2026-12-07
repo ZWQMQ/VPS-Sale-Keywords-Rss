@@ -26,7 +26,8 @@ def main() -> None:
     storage.init_db()
     backfilled = storage.backfill_feed_items_from_notifications()
     retention = archive.parse_retention(config.ARCHIVE_RETENTION)
-    log.info("数据库就绪: %s（历史推送补入 %d 条）", config.DATABASE_PATH, backfilled)
+    log.info("配置库: %s", config.DATABASE_PATH)
+    log.info("帖子库: %s（历史推送补入 %d 条）", config.POSTS_DB_PATH, backfilled)
     log.info(
         "归档: %s，热库存 %d 天，保留 %s",
         config.ARCHIVE_DIR if config.ARCHIVE_ENABLED else "关闭",

@@ -46,7 +46,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
         print(f"  {month}: {rows}")
 
     if args.vacuum:
-        conn = sqlite3.connect(config.DATABASE_PATH)
+        conn = sqlite3.connect(config.POSTS_DB_PATH)
         try:
             conn.execute("VACUUM")
         finally:

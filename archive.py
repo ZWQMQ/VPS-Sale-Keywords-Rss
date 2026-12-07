@@ -1,6 +1,6 @@
 """feed_items 按月归档与按时间范围查询。
 
-热库（data/rsshub.db）只保留最近仍在 feed 里的条目：
+热库（data/posts.db）只保留最近仍在 feed 里的条目：
 `last_seen` 超过 `FEED_HOT_KEEP_DAYS` 的条目，按 `first_seen` 所在月份
 写入 `data/archive/feed_items_YYYY-MM.db`，然后从热库删除。
 
@@ -243,7 +243,7 @@ def archive_pending(
     先写归档、再删热库；中途失败最多产生重复（查询时按 post_key 去重），不会丢数据。
     返回 {"archived": 总数, "months": {"YYYY-MM": 条数}}。
     """
-    db_path = Path(db_path or config.DATABASE_PATH)
+    db_path = Path(db_path or config.POSTS_DB_PATH)
     archive_dir = Path(archive_dir or config.ARCHIVE_DIR)
     hot_keep_days = config.FEED_HOT_KEEP_DAYS if hot_keep_days is None else hot_keep_days
     batch_size = max(1, batch_size or config.ARCHIVE_BATCH_SIZE)
@@ -381,7 +381,7 @@ def query(
     include_archives: bool = True,
 ) -> list[dict]:
     """按时间范围查询热库 + 归档，按 post_key 去重（热库优先），时间倒序。"""
-    db_path = Path(db_path or config.DATABASE_PATH)
+    db_path = Path(db_path or config.POSTS_DB_PATH)
     archive_dir = Path(archive_dir or config.ARCHIVE_DIR)
     start, end = range_bounds(since, until)
     limit = max(1, limit)
@@ -411,7 +411,7 @@ def count(
     archive_dir: Path | str | None = None,
 ) -> int:
     """范围内条数（跨库按行相加；重复归档的帖子可能被计两次）。"""
-    db_path = Path(db_path or config.DATABASE_PATH)
+    db_path = Path(db_path or config.POSTS_DB_PATH)
     archive_dir = Path(archive_dir or config.ARCHIVE_DIR)
     start, end = range_bounds(since, until)
 
@@ -460,7 +460,7 @@ def stats(
     archive_dir: Path | str | None = None,
 ) -> dict:
     """返回热库/归档的体积与行数，供 /status 或 CLI 使用。"""
-    db_path = Path(db_path or config.DATABASE_PATH)
+    db_path = Path(db_path or config.POSTS_DB_PATH)
     archive_dir = Path(archive_dir or config.ARCHIVE_DIR)
 
     def _one(path: Path) -> dict:
