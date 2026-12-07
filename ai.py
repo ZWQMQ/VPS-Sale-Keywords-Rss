@@ -183,7 +183,9 @@ def _strip_fx_note(text: str) -> str:
 
 
 _PREMIUM_TAG_RE = re.compile(r"^\s*(?:【[^】]{1,8}】|\[[^\]]{1,8}\]|（[^）]{1,8}）|\([^)]{1,8}\))?\s*[+＋]\s*(\d{2,6})")
-_PREMIUM_KW_RE = re.compile(r"(?:溢价|剩余价值|加价)\s*[+＋]?\s*(\d{2,6})")
+# 只有带 + 号的「剩余价值+N」才是加价；「剩余价值90出」是按剩余价值卖
+_PREMIUM_KW_RE = re.compile(r"(?:溢价|加价)\s*[+＋]?\s*(\d{2,6})|剩余价值\s*[+＋]\s*(\d{2,6})")
+_SELL_AT_REMAIN_RE = re.compile(r"剩余价值\s*(\d{2,6})\s*(?:元|块钱|块|r|R|￥)?\s*(?:出|卖|转|收)")
 
 
 def _premium_hint(post: dict) -> str:
@@ -193,13 +195,21 @@ def _premium_hint(post: dict) -> str:
     trade = ("出", "收", "卖", "转", "溢价", "剩余价值", "加价")
     # 标题以 +N 开头时容易被误认为国际区号（+86），因此要求同时出现交易词
     m = _PREMIUM_TAG_RE.match(title) if any(w in title for w in trade) else None
-    if not m:
+    n = m.group(1) if m else None
+    if not n:
         m = _PREMIUM_KW_RE.search(title + " " + body)
-    if not m:
-        return ""
-    n = m.group(1)
-    return (f"提示：{n} 是在剩余价值基础上的加价（溢价），不是出售价；"
-            f"出售价 = 剩余价值 + {n}，且溢价就是 {n}。")
+        if m:
+            n = m.group(1) or m.group(2)
+    if n:
+        return (f"提示：{n} 是在剩余价值基础上的加价（溢价），不是出售价；"
+                f"出售价 = 剩余价值 + {n}，且溢价就是 {n}。")
+    # 「剩余价值90元出」：卖家按剩余价值原价出手，售价=剩余价值，溢价为 0
+    m = _SELL_AT_REMAIN_RE.search(title + " " + body)
+    if m:
+        v = m.group(1)
+        return (f"提示：帖子里写“剩余价值{v}元出”，意思是按剩余价值原价出售，"
+                f"售价 = 剩余价值 = {v} 元，溢价为 0，不要再把 {v} 加到售价上。")
+    return ""
 
 
 _EXPIRY_MDY_RE = re.compile(
