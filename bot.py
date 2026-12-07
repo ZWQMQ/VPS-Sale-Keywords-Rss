@@ -190,6 +190,100 @@ def _build_notification_plain(post: dict, matched_keywords: list[str], ai_text: 
     return text
 
 
+def _build_ai_notification(post: dict, ai_text: str) -> str:
+    """分开推送时的 AI 消息：带原帖标题和链接，方便对应。"""
+    return (
+        "🤖 <b>AI 分析</b>\n"
+        f"📌 <a href=\"{_esc(post.get('link') or '')}\">{_esc(post.get('title') or '')}</a>\n\n"
+        f"{_esc(ai_text)}"
+    )
+
+
+def _build_ai_notification_plain(post: dict, ai_text: str) -> str:
+    return (
+        "🤖 AI 分析\n"
+        f"📌 {post.get('title') or ''}\n"
+        f"🔗 {post.get('link') or ''}\n\n"
+        f"{ai_text}"
+    )
+
+
+async def _analyze_post(post: dict) -> tuple[dict, Optional[str]]:
+    """抓正文 + 查历史 + 调 AI；返回（可能补过正文的）post 和分析结果。"""
+    if config.AI_FETCH_FULLTEXT:
+        content = await monitor.fetch_topic_content(post, config.AI_MAX_INPUT_CHARS)
+        if content:
+            post = {**post, "content": content}
+            logger.info("[正文] %s 字: %s", len(content), post["title"][:30])
+
+    tokens = _history_tokens(post.get("title") or "")
+    since = None
+    if config.AI_HISTORY_DAYS > 0:
+        since = (datetime.utcnow() - timedelta(days=config.AI_HISTORY_DAYS)).isoformat()
+    history_rows = storage.query_feed_items(
+        since=since,
+        source=None if tokens else post.get("source"),
+        tokens=tokens or None,
+        limit=config.AI_HISTORY_MAX_ROWS,
+    )
+    history_rows = [r for r in history_rows if r.get("link") != post.get("link")]
+    history_rows = _filter_history(history_rows, post.get("title") or "", post.get("source"))
+    history = _format_history(history_rows)
+
+    ai_text = await ai.analyze(post, history)
+    if ai_text:
+        logger.info("[AI] 已分析: %s", post["title"][:40])
+    return post, ai_text
+
+
+async def _deliver_notification(context, post: dict, matched_keywords: list[str], ai_text: Optional[str]) -> bool:
+    msg = _build_notification(post, matched_keywords, ai_text)
+    ok = await _send_with_retry(
+        context.bot, config.ALLOWED_USER_ID, msg,
+        parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+    )
+    hook_ok = await _forward_to_webhooks(_build_notification_plain(post, matched_keywords, ai_text))
+    return ok or hook_ok
+
+
+async def _deliver_ai_notification(context, post: dict, ai_text: str) -> bool:
+    msg = _build_ai_notification(post, ai_text)
+    ok = await _send_with_retry(
+        context.bot, config.ALLOWED_USER_ID, msg,
+        parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+    )
+    hook_ok = await _forward_to_webhooks(_build_ai_notification_plain(post, ai_text))
+    return ok or hook_ok
+
+
+def _record_delivery(
+    post_key: str,
+    post: dict,
+    kws: list[str],
+    delivered: bool,
+    ai_used: bool,
+) -> None:
+    status = "sent" if delivered else "failed"
+    if delivered:
+        storage.mark_seen(post_key)
+        _push_retry.pop(post_key, None)
+    else:
+        tries = _push_retry.get(post_key, 0) + 1
+        _push_retry[post_key] = tries
+        if tries >= config.PUSH_MAX_RETRIES:
+            storage.mark_seen(post_key)
+            _push_retry.pop(post_key, None)
+            logger.error("推送连续失败 %d 次，放弃: %s", tries, post["title"][:40])
+        else:
+            logger.warning("推送失败，第 %d 次，下轮重试: %s", tries, post["title"][:40])
+    for kw in kws:
+        storage.log_notification(
+            post_key, post["post_id"], post["source"],
+            kw, post["title"], post["link"], post["category"], post["author"],
+            status, ai_used=ai_used,
+        )
+
+
 # -- Commands --
 
 async def on_error(update, context) -> None:
@@ -592,7 +686,8 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"密钥：<code>{_esc(masked)}</code>\n"
         f"超时：{config.AI_TIMEOUT}s\n"
         f"最大输出：{config.AI_MAX_TOKENS} tokens\n"
-        f"失败时仍推送：{'是' if config.AI_FALLBACK_NOTIFY else '否'}",
+        f"失败时仍推送：{'是' if config.AI_FALLBACK_NOTIFY else '否'}\n"
+        f"推送方式：{'合并' if config.AI_COMBINE_PUSH else '分开（先原帖，后 AI）'}",
         parse_mode=ParseMode.HTML,
     )
 
@@ -825,61 +920,39 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
     overflow = matched_posts[cap:]
 
     sent = 0
-    for post_key, post, kws in to_send:
-        ai_text = None
-        if ai.is_enabled():
-            if config.AI_FETCH_FULLTEXT:
-                content = await monitor.fetch_topic_content(post, config.AI_MAX_INPUT_CHARS)
-                if content:
-                    post = {**post, "content": content}
-                    logger.info("[正文] %s 字: %s", len(content), post["title"][:30])
-            # 历史池按 AI_HISTORY_DAYS 限定范围，可跨月查归档；
-            # 有型号 token 时先在 SQL 里筛，避免被最近几千条截断。
-            tokens = _history_tokens(post.get("title") or "")
-            since = None
-            if config.AI_HISTORY_DAYS > 0:
-                since = (datetime.utcnow() - timedelta(days=config.AI_HISTORY_DAYS)).isoformat()
-            history_rows = storage.query_feed_items(
-                since=since,
-                source=None if tokens else post.get("source"),
-                tokens=tokens or None,
-                limit=config.AI_HISTORY_MAX_ROWS,
+    if ai.is_enabled() and not config.AI_COMBINE_PUSH:
+        # 分开推送：先把所有原帖发出去，再逐条补 AI，避免 AI 慢拖住后面的原帖
+        pending: list[tuple] = []
+        for post_key, post, kws in to_send:
+            delivered = await _deliver_notification(context, post, kws, None)
+            if delivered:
+                sent += 1
+            pending.append((post_key, post, kws, delivered))
+            await asyncio.sleep(0.3)
+
+        for post_key, post, kws, delivered in pending:
+            ai_text = None
+            ai_delivered = False
+            if delivered:
+                post, ai_text = await _analyze_post(post)
+                if ai_text:
+                    ai_delivered = await _deliver_ai_notification(context, post, ai_text)
+                    if not ai_delivered:
+                        logger.warning("AI 分析已生成但分开推送失败: %s", post["title"][:40])
+            _record_delivery(
+                post_key, post, kws, delivered,
+                bool(ai_text and ai_delivered),
             )
-            history_rows = [r for r in history_rows if r.get("link") != post.get("link")]
-            history_rows = _filter_history(history_rows, post.get("title") or "", post.get("source"))
-            history = _format_history(history_rows)
-            ai_text = await ai.analyze(post, history)
-            if ai_text:
-                logger.info("[AI] 已分析: %s", post["title"][:40])
-        msg = _build_notification(post, kws, ai_text)
-        ok = await _send_with_retry(
-            context.bot, config.ALLOWED_USER_ID, msg,
-            parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-        )
-        hook_ok = await _forward_to_webhooks(_build_notification_plain(post, kws, ai_text))
-        delivered = ok or hook_ok
-        status = "sent" if delivered else "failed"
-        if delivered:
-            storage.mark_seen(post_key)
-            _push_retry.pop(post_key, None)
-        else:
-            tries = _push_retry.get(post_key, 0) + 1
-            _push_retry[post_key] = tries
-            if tries >= config.PUSH_MAX_RETRIES:
-                storage.mark_seen(post_key)
-                _push_retry.pop(post_key, None)
-                logger.error("推送连续失败 %d 次，放弃: %s", tries, post["title"][:40])
-            else:
-                logger.warning("推送失败，第 %d 次，下轮重试: %s", tries, post["title"][:40])
-        for kw in kws:
-            storage.log_notification(
-                post_key, post["post_id"], post["source"],
-                kw, post["title"], post["link"], post["category"], post["author"],
-                status, ai_used=bool(ai_text),
-            )
-        if delivered:
-            sent += 1
-        await asyncio.sleep(0.3)
+    else:
+        for post_key, post, kws in to_send:
+            ai_text = None
+            if ai.is_enabled():
+                post, ai_text = await _analyze_post(post)
+            delivered = await _deliver_notification(context, post, kws, ai_text)
+            if delivered:
+                sent += 1
+            _record_delivery(post_key, post, kws, delivered, bool(ai_text))
+            await asyncio.sleep(0.3)
 
     if overflow:
         lines_out = []
