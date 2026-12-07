@@ -27,6 +27,7 @@
 - 结构化行情历史：`feed_items` 保存标题与摘要，供后续比价
 - 按月归档：热库只留近期数据，历史条目按 `first_seen` 月份写入 `data/archive/feed_items_YYYY-MM.db`；可配置保留 7 个月、3 年或永久
 - 范围查询：`/range` 和 `archive_cli.py` 可按时间范围查热库 + 归档；AI 比价历史也可单独限定天数
+- 数据库拆分：配置库（关键词/黑名单/设置）与帖子库（feed_items/seen/notifications）分开，备份和归档互不影响
 - 推送失败重试、单轮条数上限、溢出汇总
 - 每源独立基线，新增源不会补推历史帖
 
@@ -47,6 +48,8 @@ docker logs -f rsshub
 | `AI_BASE_URL` | - | OpenAI 兼容接口地址 |
 | `AI_API_KEY` | - | 接口密钥 |
 | `POLL_INTERVAL` | 30 | 轮询间隔（秒） |
+| `DATABASE_PATH` | `data/rsshub.db` | 配置库：关键词、黑名单、运行设置 |
+| `POSTS_DB_PATH` | `data/posts.db` | 帖子库：feed_items、seen_posts、notifications |
 | `AI_MODEL` | - | 模型名，如 `gpt-4o-mini` |
 | `AI_MAX_TOKENS` | 8000 | 输出上限；推理型模型给少了会空输出 |
 | `AI_WEB_SEARCH` | true | 是否让模型联网搜索 |
@@ -90,7 +93,7 @@ docker logs -f rsshub
 
 ## 归档与保留
 
-热库 `data/rsshub.db` 不再无限增长：`last_seen` 超过 `FEED_HOT_KEEP_DAYS` 的条目，会先写入
+热库 `data/posts.db` 不再无限增长：`last_seen` 超过 `FEED_HOT_KEEP_DAYS` 的条目，会先写入
 `data/archive/feed_items_YYYY-MM.db`，再从热库删除。仍在 feed 窗口内的条目不会被搬走，
 因此不会出现“归档后又重新入库”的重复推送。
 
@@ -117,6 +120,20 @@ python archive_cli.py query --from 2026-01 --to 2026-06 --tokens halo,wawo
 归档任务默认每小时检查一次（`ARCHIVE_INTERVAL_SECONDS`），在每轮轮询结束后触发，
 不需要额外 cron。AI 分析用的历史由 `AI_HISTORY_DAYS` 限定，并会同时查询热库和范围内的归档。
 
+### 从单库拆分
+
+旧版本所有表都在 `data/rsshub.db`。升级后先用脚本迁移（会先停容器）：
+
+```bash
+docker compose stop rsshub
+docker run --rm -v "$PWD/data:/app/data" --env-file .env rsshub:latest \
+  python migrate_split_db.py --apply
+docker compose up -d
+```
+
+脚本会复制帖子表到 `data/posts.db`、逐表校验行数，再删除旧库中的帖子表并 VACUUM；
+如果校验不通过会保留旧表。加 `--keep-old` 可以只复制不删除。
+
 ## 匹配规则
 
 - **黑名单优先**：帖子先过黑名单，命中就标记已见、直接跳过，不参与关键词匹配。
@@ -136,5 +153,6 @@ ai.py       AI 分析与输出清洗
 storage.py  SQLite 存储
 archive.py  feed_items 按月归档与范围查询
 archive_cli.py  归档维护 / 查询 CLI
+migrate_split_db.py  单库 → 配置库 + 帖子库迁移
 webhook.py  企业微信/通用 webhook 转发
 ```
