@@ -9,7 +9,7 @@
     python migrate_split_db.py --apply    # 复制并校验，然后删除旧库里的帖子表
     python migrate_split_db.py --apply --keep-old  # 复制校验，但保留旧表
 
-迁移前请先停掉 rsshub 容器，避免写入竞争。脚本会先把配置库备份到同目录。
+迁移前请先停掉 rsshub 容器，避免写入竞争。脚本会先把配置库备份到 data/backups。
 """
 
 from __future__ import annotations
@@ -82,7 +82,9 @@ def main() -> int:
 
         # 停容器后配置库没有写入，仍做一份备份保险
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-        backup = old_path.with_name(f"{old_path.name}.pre-split-{ts}")
+        backup_dir = old_path.parent / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup = backup_dir / f"{old_path.name}.pre-split-{ts}"
         shutil.copy2(old_path, backup)
         print(f"配置库备份: {backup}")
 
