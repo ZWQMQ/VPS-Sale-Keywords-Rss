@@ -24,6 +24,8 @@
   - 汇率只用于换算，不写进输出
   - 节日/促销名（黑五、Cyber Monday、双11 等）可作为购买日期，用于推算到期日与剩余价值；非本帖明写的日期标注“按节日推算”
 - 结构化行情历史：`feed_items` 保存标题与摘要，供后续比价
+- 按月归档：热库只留近期数据，历史条目按 `first_seen` 月份写入 `data/archive/feed_items_YYYY-MM.db`；可配置保留 7 个月、3 年或永久
+- 范围查询：`/range` 和 `archive_cli.py` 可按时间范围查热库 + 归档；AI 比价历史也可单独限定天数
 - 推送失败重试、单轮条数上限、溢出汇总
 - 每源独立基线，新增源不会补推历史帖
 
@@ -50,6 +52,12 @@ docker logs -f rsshub
 | `AI_MAX_BYTES` | 1250 | AI 正文上限（企业微信 2048 字节约束） |
 | `MAX_NOTIFICATIONS_PER_POLL` | 10 | 单轮最多推几条，超出走汇总 |
 | `SEEN_KEEP_DAYS` | 180 | 已见记录保留天数，需大于源 feed 窗口 |
+| `ARCHIVE_ENABLED` | true | 是否启用按月归档；关闭后回退为直接删除 |
+| `ARCHIVE_DIR` | `data/archive` | 归档目录，位于 `./data` 下会随 bind mount 持久化 |
+| `ARCHIVE_RETENTION` | `7m` | 归档保留：`7m` / `3y` / `180d` / `forever` |
+| `FEED_HOT_KEEP_DAYS` | 180 | 热库保留天数，需大于源 feed 窗口（LowEndTalk 约 95 天） |
+| `AI_HISTORY_DAYS` | 180 | AI 比价历史范围（天），`0` = 不限 |
+| `AI_HISTORY_MAX_ROWS` | 5000 | 单次历史查询上限 |
 
 ## 命令
 
@@ -68,6 +76,7 @@ docker logs -f rsshub
 /status               运行状态
 /pause /resume        暂停或恢复推送
 /history [N]          最近 N 条通知
+/range <起> [止] [源]  按时间范围查历史（热库 + 归档）
 /sources              订阅源详情
 /testhook             测试 webhook 连通性
 
@@ -76,6 +85,35 @@ docker logs -f rsshub
 /aitest               测试模型连通性
 /analyze <标题>       手工试分析一条
 ```
+
+## 归档与保留
+
+热库 `data/rsshub.db` 不再无限增长：`last_seen` 超过 `FEED_HOT_KEEP_DAYS` 的条目，会先写入
+`data/archive/feed_items_YYYY-MM.db`，再从热库删除。仍在 feed 窗口内的条目不会被搬走，
+因此不会出现“归档后又重新入库”的重复推送。
+
+保留策略按整月删除：`7m` 表示保留最近 7 个月，边界月份保留；`forever` 不删除。
+归档文件每月一个 SQLite 库，查询时只打开时间范围覆盖的月份，单月损坏不影响其它月份。
+
+```bash
+# 查看热库 / 各月归档体积
+python archive_cli.py stats
+
+# 立即归档超窗数据（默认 180 天），并压缩热库
+python archive_cli.py archive --vacuum
+
+# 按保留策略删除过期归档
+python archive_cli.py purge
+
+# 按范围查询（支持 YYYY-MM 或 YYYY-MM-DD）
+python archive_cli.py query --from 2026-01 --to 2026-03 --source nodeseek --limit 20
+
+# 标题关键词过滤
+python archive_cli.py query --from 2026-01 --to 2026-06 --tokens halo,wawo
+```
+
+归档任务默认每小时检查一次（`ARCHIVE_INTERVAL_SECONDS`），在每轮轮询结束后触发，
+不需要额外 cron。AI 分析用的历史由 `AI_HISTORY_DAYS` 限定，并会同时查询热库和范围内的归档。
 
 ## 匹配规则
 
@@ -94,6 +132,7 @@ bot.py      命令处理、轮询、推送
 monitor.py  feed 拉取与匹配
 ai.py       AI 分析与输出清洗
 storage.py  SQLite 存储
+archive.py  feed_items 按月归档与范围查询
+archive_cli.py  归档维护 / 查询 CLI
 webhook.py  企业微信/通用 webhook 转发
 ```
-
