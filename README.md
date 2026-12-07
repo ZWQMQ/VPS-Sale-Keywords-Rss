@@ -25,7 +25,7 @@
   - 节日/促销名（黑五、Cyber Monday、双11 等）可作为购买日期，用于推算到期日与剩余价值；非本帖明写的日期标注“按节日推算”
 - AI 推送方式可配置：默认与原帖合并；关闭后先推原帖，再单独推 AI 分析
 - 结构化行情历史：`feed_items` 保存标题与摘要，供后续比价
-- 按月归档：热库只留近期数据，历史条目按 `first_seen` 月份写入 `data/archive/feed_items_YYYY-MM.db`；可配置保留 7 个月、3 年或永久
+- 按月归档：热库只留近期数据，历史条目按 `first_seen` 月份写入 `data/archive/YYYY/MM/feed_items.db`；可配置保留 7 个月、3 年或永久
 - 范围查询：`/range` 和 `archive_cli.py` 可按时间范围查热库 + 归档；AI 比价历史也可单独限定天数
 - 数据库拆分：配置库（关键词/黑名单/设置）与帖子库（feed_items/seen/notifications）分开，备份和归档互不影响
 - 推送失败重试、单轮条数上限、溢出汇总
@@ -94,11 +94,12 @@ docker logs -f rsshub
 ## 归档与保留
 
 热库 `data/posts.db` 不再无限增长：`last_seen` 超过 `FEED_HOT_KEEP_DAYS` 的条目，会先写入
-`data/archive/feed_items_YYYY-MM.db`，再从热库删除。仍在 feed 窗口内的条目不会被搬走，
+`data/archive/YYYY/MM/feed_items.db`，再从热库删除。仍在 feed 窗口内的条目不会被搬走，
 因此不会出现“归档后又重新入库”的重复推送。
 
 保留策略按整月删除：`7m` 表示保留最近 7 个月，边界月份保留；`forever` 不删除。
-归档文件每月一个 SQLite 库，查询时只打开时间范围覆盖的月份，单月损坏不影响其它月份。
+归档文件按月放进年/月文件夹，每月一个 SQLite 库；查询时只打开时间范围覆盖的月份，
+单月损坏不影响其它月份。旧版平铺的 `feed_items_YYYY-MM.db` 会自动搬到新布局（读取也兼容旧文件）。
 
 ```bash
 # 查看热库 / 各月归档体积
