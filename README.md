@@ -64,6 +64,7 @@ docker logs -f rsshub
 | `ARCHIVE_RETENTION` | `7m` | 归档保留：`7m` / `3y` / `180d` / `forever` |
 | `FEED_HOT_KEEP_DAYS` | 180 | 热库保留天数，需大于源 feed 窗口（LowEndTalk 约 95 天） |
 | `FEED_LAST_SEEN_REFRESH_SECONDS` | 3600 | 同一帖子 `last_seen` 刷新间隔，减少重复写入 |
+| `ARCHIVE_INTERVAL_SECONDS` | 86400 | 归档检查间隔（秒），86400 = 每天一次 |
 | `AI_HISTORY_DAYS` | 180 | AI 比价历史范围（天），`0` = 不限 |
 | `AI_HISTORY_MAX_ROWS` | 5000 | 单次历史查询上限 |
 
@@ -121,7 +122,7 @@ python archive_cli.py query --from 2026-01 --to 2026-03 --source nodeseek --limi
 python archive_cli.py query --from 2026-01 --to 2026-06 --tokens halo,wawo
 ```
 
-归档任务默认每小时检查一次（`ARCHIVE_INTERVAL_SECONDS`），在每轮轮询结束后触发，
+归档任务默认每天检查一次（`ARCHIVE_INTERVAL_SECONDS=86400`），在每轮轮询结束后触发，
 不需要额外 cron。AI 分析用的历史由 `AI_HISTORY_DAYS` 限定，并会同时查询热库和范围内的归档。
 
 ### 从单库拆分
