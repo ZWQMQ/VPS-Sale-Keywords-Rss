@@ -18,7 +18,7 @@ def _bool(name: str, default: bool) -> bool:
 TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
 ALLOWED_USER_ID: int = int(os.getenv("ALLOWED_USER_ID", "0"))
 
-POLL_INTERVAL: int = int(os.getenv("POLL_INTERVAL", "60"))
+POLL_INTERVAL: int = int(os.getenv("POLL_INTERVAL", "15"))
 # 配置库：关键词、黑名单、运行设置
 DATABASE_PATH: str = os.getenv("DATABASE_PATH", "data/rsshub.db")
 # 帖子库：feed_items / seen_posts / notifications
