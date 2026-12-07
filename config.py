@@ -29,10 +29,22 @@ SEEN_KEEP_DAYS: int = int(os.getenv("SEEN_KEEP_DAYS", "180"))
 # 推送失败最多重试几次（每次轮询算一次），超过后放弃并标已见
 PUSH_MAX_RETRIES: int = int(os.getenv("PUSH_MAX_RETRIES", "3"))
 
+# ── 归档 ───────────────────────────────────────────
+# 热库只保留近期数据；last_seen 超窗的条目按月搬进 ARCHIVE_DIR
+ARCHIVE_ENABLED: bool = _bool("ARCHIVE_ENABLED", True)
+ARCHIVE_DIR: str = os.getenv("ARCHIVE_DIR", "data/archive")
+# 保留策略：7m / 3y / 180d / forever（0 也视为永久）
+ARCHIVE_RETENTION: str = os.getenv("ARCHIVE_RETENTION", "7m").strip()
+# 归档检查频率（秒），避免每 30 秒轮询都扫一遍
+ARCHIVE_INTERVAL_SECONDS: int = int(os.getenv("ARCHIVE_INTERVAL_SECONDS", "3600"))
+ARCHIVE_BATCH_SIZE: int = int(os.getenv("ARCHIVE_BATCH_SIZE", "5000"))
+# 热库保留天数：必须长于任一源 feed 的窗口（LowEndTalk 当前约 95 天）
+FEED_HOT_KEEP_DAYS: int = int(os.getenv("FEED_HOT_KEEP_DAYS", str(SEEN_KEEP_DAYS)))
+
 SUMMARY_ENABLED: bool = _bool("SUMMARY_ENABLED", True)
 SUMMARY_MAX_CHARS: int = int(os.getenv("SUMMARY_MAX_CHARS", "200"))
 
-# ── 订阅源 ───────────────────────────────────────────────
+# ── 订阅源 ─────────────────────────────────────────────────
 # category_param: 该源是否支持 ?category=xxx 参数分开拉取
 DEFAULT_SOURCES: list[dict[str, Any]] = [
     {
@@ -136,6 +148,10 @@ AI_FETCH_FULLTEXT: bool = _bool("AI_FETCH_FULLTEXT", True)
 AI_MAX_BYTES: int = int(os.getenv("AI_MAX_BYTES", "1250"))
 # 抓取到的正文最多取多少字符送入 AI（0=不限制）
 AI_MAX_INPUT_CHARS: int = int(os.getenv("AI_MAX_INPUT_CHARS", "4000"))
+# AI 比价历史的时间范围（天）；0 = 不限（受归档保留策略约束）
+AI_HISTORY_DAYS: int = int(os.getenv("AI_HISTORY_DAYS", "180"))
+# 单次历史查询最多取多少行，避免范围过大拖慢分析
+AI_HISTORY_MAX_ROWS: int = int(os.getenv("AI_HISTORY_MAX_ROWS", "5000"))
 
 AI_SYSTEM_PROMPT: str = os.getenv("AI_SYSTEM_PROMPT", "").strip() or (
     "你是VPS/账号交易帖分析助手。只依据帖子正文、给定历史RSS记录和可核实来源，简洁输出两段，不要开场白或结论。"
