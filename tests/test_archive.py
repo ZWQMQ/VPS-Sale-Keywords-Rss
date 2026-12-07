@@ -94,7 +94,8 @@ class ArchiveTest(unittest.TestCase):
             db_path=self.db, archive_dir=self.archives, hot_keep_days=30
         )
         self.assertEqual(again["archived"], 0)
-        self.assertTrue((self.archives / "feed_items_2025-01.db").exists())
+        self.assertTrue(archive.archive_path(self.archives, "2025-01").exists())
+        self.assertTrue((self.archives / "2025" / "01" / "feed_items.db").exists())
 
     def test_archive_keeps_active_rows_in_hot(self) -> None:
         self._insert("old", "2025-01-01T00:00:00")
@@ -142,6 +143,30 @@ class ArchiveTest(unittest.TestCase):
 
         rows = archive.query(db_path=self.db, archive_dir=self.archives)
         self.assertEqual({r["post_key"] for r in rows}, {"a", "b", "c"})
+
+    def test_legacy_flat_layout_is_read_and_migrated(self) -> None:
+        legacy = archive.legacy_archive_path(self.archives, "2025-01")
+        archive.ensure_db(legacy)
+        conn = sqlite3.connect(legacy)
+        conn.execute(
+            "INSERT INTO feed_items VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("old", "nodeseek", "旧布局", "https://e.com/old", "", "",
+             "2025-01-10T00:00:00", "2025-01-10T00:00:00"),
+        )
+        conn.commit()
+        conn.close()
+
+        # 读取仍然能找到旧文件
+        rows = archive.query("2025-01", "2025-01", db_path=self.db, archive_dir=self.archives)
+        self.assertEqual([r["post_key"] for r in rows], ["old"])
+
+        moved = archive.migrate_layout(self.archives)
+        self.assertEqual(moved, ["2025-01"])
+        self.assertFalse(legacy.exists())
+        self.assertTrue(archive.archive_path(self.archives, "2025-01").exists())
+
+        rows = archive.query("2025-01", "2025-01", db_path=self.db, archive_dir=self.archives)
+        self.assertEqual([r["post_key"] for r in rows], ["old"])
 
     def test_query_tokens_filter(self) -> None:
         self._insert("halo", "2025-01-10T00:00:00", title="出 HaloCloud 2c4g")
