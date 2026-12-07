@@ -2,9 +2,21 @@
 
 多源 RSS 关键词监控 + AI 行情分析工具。 VPS / 主机交易帖，命中关键词后推送 Telegram，可选企业微信 webhook。
 
+## 监控源
+
+| 源 | 说明 |
+|---|---|
+| NodeSeek | `rss.nodeseek.com`（交易区，条目级过滤） |
+| SB.SB | `/go/trade/atom.xml` |
+| V2EX | 全站 feed（`all4all.xml`），按版块过滤到交易 |
+| LowEndTalk | `Service Transfers` 分区 |
+| NodeLoc | `n/trade` 节点 |
+
+推送只保留交易版块；`feed_items` 历史库会先落各源拉到的条目（可能含少量非交易），
+用于比价，不参与推送。
+
 ## 功能
 
-- 多订阅源轮询（NodeSeek、SB.SB、V2EX、LowEndTalk、NodeLoc）
 - 关键词过滤（支持按源限定、正则模式、不区分大小写）
 - 黑名单：命中即跳过，可按源限定，优先于关键词匹配
 - AI 两段分析：概况 / 行情
@@ -19,117 +31,134 @@
 - 范围查询：`/range` 和 `archive_cli.py` 可按时间范围查热库 + 归档；AI 比价历史也可单独限定天数
 - 数据库拆分：配置库（关键词/黑名单/设置）与帖子库（feed_items/seen/notifications）分开，备份和归档互不影响
 - 推送失败重试、单轮条数上限、溢出汇总
+- 每源独立基线，新增源不会补推历史帖
 
 ## 快速开始
 
 ```bash
-cp .env.example .env
-# 编辑 .env，至少填 TELEGRAM_BOT_TOKEN、ALLOWED_USER_ID
-pip install -r requirements.txt
-python main.py
-```
-
-Docker：
-
-```bash
+cp .env.example .env   # 填入 Bot Token、AI Key、Telegram ID
 docker compose up -d --build
-docker compose logs -f
+docker logs -f rsshub
 ```
 
-## 配置
+## 关键配置
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `TELEGRAM_BOT_TOKEN` | — | Bot Token |
-| `ALLOWED_USER_ID` | 0 | 允许使用的 Telegram 用户 ID |
+| `TELEGRAM_BOT_TOKEN` | - | 必填，BotFather 获取 |
+| `ALLOWED_USER_ID` | - | 必填，你的 Telegram 数字 ID，只有它能用命令 |
+| `AI_BASE_URL` | - | OpenAI 兼容接口地址 |
+| `AI_API_KEY` | - | 接口密钥 |
 | `POLL_INTERVAL` | 15 | 轮询间隔（秒） |
-| `DATABASE_PATH` | `data/rsshub.db` | 配置库（关键词/黑名单/设置） |
-| `POSTS_DB_PATH` | `data/posts.db` | 帖子库（feed_items/seen/notifications） |
-| `MAX_NOTIFICATIONS_PER_POLL` | 10 | 单轮最多推送条数 |
-| `RSS_FAIL_ALERT_THRESHOLD` | 4 | 连续失败多少次告警 |
-| `SEEN_KEEP_DAYS` | 180 | 已见记录保留天数 |
-| `PUSH_MAX_RETRIES` | 3 | 推送失败最多重试次数 |
-| `SUMMARY_ENABLED` | true | 是否在推送里带摘要 |
-| `SUMMARY_MAX_CHARS` | 200 | 摘要截断长度 |
-
-### 归档
-
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `ARCHIVE_ENABLED` | true | 是否启用归档 |
-| `ARCHIVE_DIR` | `data/archive` | 归档根目录，按 `YYYY/MM` 分文件夹 |
-| `ARCHIVE_RETENTION` | `7m` | 保留策略：`7m` / `3y` / `180d` / `forever` |
-| `ARCHIVE_INTERVAL_SECONDS` | 3600 | 归档检查间隔（秒） |
-| `ARCHIVE_BATCH_SIZE` | 5000 | 单批搬运条数 |
-| `FEED_HOT_KEEP_DAYS` | `SEEN_KEEP_DAYS` | 热库保留天数 |
-| `FEED_LAST_SEEN_REFRESH_SECONDS` | 3600 | 同一帖子 last_seen 刷新间隔 |
-
-热库只保留 `FEED_HOT_KEEP_DAYS` 内的条目；超过的按月搬进 `data/archive/YYYY/MM/feed_items.db`。
-`ARCHIVE_RETENTION` 到期后删除整月文件。归档检查按 `ARCHIVE_INTERVAL_SECONDS` 执行，不需要额外 cron。AI 分析用的历史由 `AI_HISTORY_DAYS` 限定，并会同时查询热库和范围内的归档。
-
-### AI 分析
-
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `AI_ENABLED` | false | 是否启用 AI 分析 |
-| `AI_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容接口地址 |
-| `AI_API_KEY` | — | 接口密钥 |
-| `AI_MODEL` | `deepseek-chat` | 模型名 |
-| `AI_TIMEOUT` | 90 | 单次请求超时（秒） |
-| `AI_MAX_TOKENS` | 900 | 输出 token 上限 |
-| `AI_TEMPERATURE` | 0.3 | 温度 |
-| `AI_WEB_SEARCH` | true | 服务端内置联网搜索 |
-| `AI_FETCH_FULLTEXT` | true | 分析前抓原帖正文 |
-| `AI_MAX_INPUT_CHARS` | 4000 | 送入 AI 的正文上限（0=不限） |
-| `AI_MAX_BYTES` | 1250 | 推送文本字节上限（企微限制） |
-| `AI_HISTORY_DAYS` | 180 | 比价历史时间范围（天，0=不限） |
-| `AI_HISTORY_MAX_ROWS` | 5000 | 单次历史查询行数上限 |
-| `AI_FALLBACK_NOTIFY` | true | AI 失败仍推原帖 |
-| `AI_COMBINE_PUSH` | true | true=与原帖合并推送；false=先推原帖，再单独推 AI 分析 |
+| `DATABASE_PATH` | `data/rsshub.db` | 配置库：关键词、黑名单、运行设置 |
+| `POSTS_DB_PATH` | `data/posts.db` | 帖子库：feed_items、seen_posts、notifications |
+| `AI_MODEL` | `deepseek-chat` | 模型名，如 `gpt-4o-mini` |
+| `AI_MAX_TOKENS` | 900 | 输出上限；`.env.example` 示例 8000，推理型模型给少了会空输出 |
+| `AI_WEB_SEARCH` | true | 是否让模型联网搜索 |
+| `AI_MAX_BYTES` | 1250 | AI 正文上限（企业微信 2048 字节约束） |
+| `AI_COMBINE_PUSH` | true | AI 是否与原帖合并推送；`false` = 先推原帖，再单独推 AI |
+| `MAX_NOTIFICATIONS_PER_POLL` | 10 | 单轮最多推几条，超出走汇总 |
+| `SEEN_KEEP_DAYS` | 180 | 已见记录保留天数，需大于源 feed 窗口 |
+| `ARCHIVE_ENABLED` | true | 是否启用按月归档；关闭后回退为直接删除 |
+| `ARCHIVE_DIR` | `data/archive` | 归档目录，位于 `./data` 下会随 bind mount 持久化 |
+| `ARCHIVE_RETENTION` | `7m` | 归档保留：`7m` / `3y` / `180d` / `forever` |
+| `FEED_HOT_KEEP_DAYS` | 180 | 热库保留天数，需大于源 feed 窗口（LowEndTalk 约 95 天） |
+| `FEED_LAST_SEEN_REFRESH_SECONDS` | 3600 | 同一帖子 `last_seen` 刷新间隔，减少重复写入 |
+| `AI_HISTORY_DAYS` | 180 | AI 比价历史范围（天），`0` = 不限 |
+| `AI_HISTORY_MAX_ROWS` | 5000 | 单次历史查询上限 |
 
 ## 命令
 
-| 命令 | 说明 |
-|---|---|
-| `/start` | 状态概览与命令列表 |
-| `/keywords` | 关键词管理 |
-| `/sources` | 订阅源开关与分类 |
-| `/range` | 按时间范围查询历史帖 |
-| `/archive` | 归档状态与手动触发 |
-| `/aitest` | 测试 AI 接口连通性 |
-| `/help` | 帮助 |
-
-## 关键词规则
-
-- 默认不区分大小写，支持正则
-- 可按源限定：`关键词@源key`（如 `99刀@nodeseek`）
-- 中文品牌可识别：`绿云`、`搬瓦工` 等中文品牌与 `hosthatch`、`racknerd` 等英文品牌同等对待，用于匹配本地行情历史。
-
-## 目录结构
-
 ```
-config.py      配置与默认提示词
-main.py        入口与轮询主循环
-monitor.py     RSS 拉取与关键词匹配
-ai.py          AI 分析与输出清洗
-storage.py     数据库读写
-archive.py     归档搬运与范围查询
-archive_cli.py 命令行范围查询
-bot.py         Telegram 命令
-webhook.py     企业微信 fan-out
-migrate_split_db.py  旧库拆分迁移
-scripts/       部署与备份脚本
-tests/         单元测试
+【关键词】
+/add <词> [源]        添加关键词，不写源则对所有源生效
+/remove <词> [源]     删除关键词
+/list                 列出关键词规则
+
+【黑名单】
+/block <词> [源]      命中即跳过，优先于关键词匹配
+/unblock <词> [源]    移出黑名单
+/blocks               列出黑名单
+
+【运行】
+/status               运行状态
+/pause /resume        暂停或恢复推送
+/history [N]          最近 N 条通知
+/range <起> [止] [源]  按时间范围查历史（热库 + 归档）
+/sources              订阅源详情
+/testhook             测试 webhook 连通性
+
+【AI】
+/ai                   查看 AI 配置
+/aitest               测试模型连通性
+/analyze <标题>       手工试分析一条
 ```
 
-## 测试
+## 归档与保留
+
+热库 `data/posts.db` 不再无限增长：`last_seen` 超过 `FEED_HOT_KEEP_DAYS` 的条目，会先写入
+`data/archive/YYYY/MM/feed_items.db`，再从热库删除。仍在 feed 窗口内的条目不会被搬走，
+因此不会出现“归档后又重新入库”的重复推送。
+
+保留策略按整月删除：`7m` 表示保留最近 7 个月，边界月份保留；`forever` 不删除。
+归档文件按月放进年/月文件夹，每月一个 SQLite 库；查询时只打开时间范围覆盖的月份，
+单月损坏不影响其它月份。旧版平铺的 `feed_items_YYYY-MM.db` 会自动搬到新布局（读取也兼容旧文件）。
 
 ```bash
-python -m unittest discover -s tests -p 'test_*.py'
+# 查看热库 / 各月归档体积
+python archive_cli.py stats
+
+# 立即归档超窗数据（默认 180 天）；--vacuum 会锁库，建议先停容器
+python archive_cli.py archive --vacuum
+
+# 按保留策略删除过期归档
+python archive_cli.py purge
+
+# 按范围查询（支持 YYYY-MM 或 YYYY-MM-DD）
+python archive_cli.py query --from 2026-01 --to 2026-03 --source nodeseek --limit 20
+
+# 标题关键词过滤
+python archive_cli.py query --from 2026-01 --to 2026-06 --tokens halo,wawo
 ```
 
-## 说明
+归档任务默认每小时检查一次（`ARCHIVE_INTERVAL_SECONDS`），在每轮轮询结束后触发，
+不需要额外 cron。AI 分析用的历史由 `AI_HISTORY_DAYS` 限定，并会同时查询热库和范围内的归档。
 
-- 单个 SQLite 库足够，持续累积靠归档控制体积
-- 热库与归档库结构一致，查询时合并去重
-- `.env` 与 `data/` 不随代码分发
+### 从单库拆分
+
+旧版本所有表都在 `data/rsshub.db`。升级后先用脚本迁移（会先停容器）：
+
+```bash
+docker compose stop rsshub
+docker run --rm -v "$PWD/data:/app/data" --env-file .env rsshub:latest \
+  python migrate_split_db.py --apply
+docker compose up -d
+```
+
+脚本会复制帖子表到 `data/posts.db`、逐表校验行数，再删除旧库中的帖子表并 VACUUM；
+如果校验不通过会保留旧表。加 `--keep-old` 可以只复制不删除。
+如果跳过迁移直接启动，程序会检测到旧库里的 `feed_items` 而拒绝启动，避免空帖子库导致重复推送。
+配置库备份会写到 `data/backups/`。
+
+## 匹配规则
+
+- **黑名单优先**：帖子先过黑名单，命中就标记已见、直接跳过，不参与关键词匹配。
+- **链接不计入**：正文里的 URL 会先剔除，链接里的字符不会触发关键词。
+- **短词要词边界**：`rn`、`ccs`、`cdt` 这类不超过 3 个字母的英文关键词必须独立成词，不会命中 `torna**rn**o`、`beauha**rn**ois` 里的片段。
+- **4 位品牌词按包含匹配**：`halo`、`wawo` 这类 4 位品牌词不加词边界，因此 `halocloud`、`wawo59` 能命中；`greencloud` 等更长品牌词同样按包含匹配。
+- **中文品牌可识别**：`绿云`、`搬瓦工` 等中文品牌与 `hosthatch`、`racknerd` 等英文品牌同等对待，用于匹配本地行情历史。
+
+
+## 目录
+
+```
+main.py     入口与调度
+bot.py      命令处理、轮询、推送
+monitor.py  feed 拉取与匹配
+ai.py       AI 分析与输出清洗
+storage.py  SQLite 存储
+archive.py  feed_items 按月归档与范围查询
+archive_cli.py  归档维护 / 查询 CLI
+migrate_split_db.py  单库 → 配置库 + 帖子库迁移
+webhook.py  企业微信/通用 webhook 转发
+```
