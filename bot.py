@@ -326,6 +326,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/status — 运行状态\n"
         "/pause /resume — 暂停或恢复\n"
         "/history [N] — 最近通知\n"
+        "/range <起> [止] [源] — 范围查历史\n"
         "/sources — 订阅源详情\n"
         "/testhook — 测试 webhook\n\n"
         "<b>AI</b>\n"
