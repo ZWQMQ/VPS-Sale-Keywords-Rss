@@ -6,13 +6,14 @@
 
 | 源 | 说明 |
 |---|---|
-| NodeSeek | `rss.nodeseek.com`（只取交易区，条目级过滤） |
+| NodeSeek | `rss.nodeseek.com`（交易区，条目级过滤） |
 | SB.SB | `/go/trade/atom.xml` |
-| V2EX | `二手交易` 节点 feed |
+| V2EX | 全站 feed（`all4all.xml`），按版块过滤到交易 |
 | LowEndTalk | `Service Transfers` 分区 |
 | NodeLoc | `n/trade` 节点 |
 
-所有源统一锁定交易分区，非交易条目直接丢弃。
+推送只保留交易版块；`feed_items` 历史库会先落各源拉到的条目（可能含少量非交易），
+用于比价，不参与推送。
 
 ## 功能
 
@@ -24,7 +25,7 @@
   - 汇率只用于换算，不写进输出
   - 节日/促销名（黑五、Cyber Monday、双11 等）可作为购买日期，用于推算到期日与剩余价值；非本帖明写的日期标注“按节日推算”
 - AI 推送方式可配置：默认与原帖合并；关闭后先推原帖，再单独推 AI 分析
-- 结构化行情历史：`feed_items` 保存标题与摘要，供后续比价
+- 结构化行情历史：`feed_items` 保存每次拉到的标题与摘要（含未命中），供后续比价
 - 按月归档：热库只留近期数据，历史条目按 `first_seen` 月份写入 `data/archive/YYYY/MM/feed_items.db`；可配置保留 7 个月、3 年或永久
 - 范围查询：`/range` 和 `archive_cli.py` 可按时间范围查热库 + 归档；AI 比价历史也可单独限定天数
 - 数据库拆分：配置库（关键词/黑名单/设置）与帖子库（feed_items/seen/notifications）分开，备份和归档互不影响
@@ -47,11 +48,11 @@ docker logs -f rsshub
 | `ALLOWED_USER_ID` | - | 必填，你的 Telegram 数字 ID，只有它能用命令 |
 | `AI_BASE_URL` | - | OpenAI 兼容接口地址 |
 | `AI_API_KEY` | - | 接口密钥 |
-| `POLL_INTERVAL` | 30 | 轮询间隔（秒） |
+| `POLL_INTERVAL` | 60 | 轮询间隔（秒）；`.env.example` 示例 30 |
 | `DATABASE_PATH` | `data/rsshub.db` | 配置库：关键词、黑名单、运行设置 |
 | `POSTS_DB_PATH` | `data/posts.db` | 帖子库：feed_items、seen_posts、notifications |
-| `AI_MODEL` | - | 模型名，如 `gpt-4o-mini` |
-| `AI_MAX_TOKENS` | 8000 | 输出上限；推理型模型给少了会空输出 |
+| `AI_MODEL` | `deepseek-chat` | 模型名，如 `gpt-4o-mini` |
+| `AI_MAX_TOKENS` | 900 | 输出上限；`.env.example` 示例 8000，推理型模型给少了会空输出 |
 | `AI_WEB_SEARCH` | true | 是否让模型联网搜索 |
 | `AI_MAX_BYTES` | 1250 | AI 正文上限（企业微信 2048 字节约束） |
 | `AI_COMBINE_PUSH` | true | AI 是否与原帖合并推送；`false` = 先推原帖，再单独推 AI |
@@ -106,7 +107,7 @@ docker logs -f rsshub
 # 查看热库 / 各月归档体积
 python archive_cli.py stats
 
-# 立即归档超窗数据（默认 180 天），并压缩热库
+# 立即归档超窗数据（默认 180 天）；--vacuum 会锁库，建议先停容器
 python archive_cli.py archive --vacuum
 
 # 按保留策略删除过期归档
@@ -136,6 +137,7 @@ docker compose up -d
 脚本会复制帖子表到 `data/posts.db`、逐表校验行数，再删除旧库中的帖子表并 VACUUM；
 如果校验不通过会保留旧表。加 `--keep-old` 可以只复制不删除。
 如果跳过迁移直接启动，程序会检测到旧库里的 `feed_items` 而拒绝启动，避免空帖子库导致重复推送。
+配置库备份会写到 `data/backups/`。
 
 ## 匹配规则
 
