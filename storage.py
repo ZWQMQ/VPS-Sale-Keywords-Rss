@@ -365,8 +365,9 @@ def cleanup_old_feed_items(keep_days: int = 180) -> None:
 
 
 def archive_and_prune(force: bool = False) -> dict:
-    """把超窗条目搬进按月归档，并清理过期归档。按 ARCHIVE_INTERVAL_SECONDS 节流。
+    """把超窗条目搬进按月归档，并清理过期归档。
 
+    频率由 ARCHIVE_SCHEDULE 控制：monthly 按自然月判断，其余按 ARCHIVE_INTERVAL_SECONDS 秒数节流。
     返回 {"archived": N, "months": {...}, "purged": ["YYYY-MM", ...]}。
     归档关闭时返回空 dict，调用方应回退到 cleanup_old_feed_items。
     """
@@ -378,11 +379,16 @@ def archive_and_prune(force: bool = False) -> dict:
         last = get_setting("archive:last_run")
         if last:
             try:
-                elapsed = (now - datetime.fromisoformat(last)).total_seconds()
-                if elapsed < config.ARCHIVE_INTERVAL_SECONDS:
-                    return {}
+                last_run = datetime.fromisoformat(last)
             except ValueError:
-                pass
+                last_run = None
+            if last_run is not None:
+                if config.ARCHIVE_SCHEDULE == "monthly":
+                    # 按自然月：本月已跑过就跳过
+                    if (last_run.year, last_run.month) == (now.year, now.month):
+                        return {}
+                elif (now - last_run).total_seconds() < config.ARCHIVE_INTERVAL_SECONDS:
+                    return {}
 
     result = archive.archive_pending(db_path=config.POSTS_DB_PATH)
     retention = archive.parse_retention(config.ARCHIVE_RETENTION)
@@ -453,7 +459,26 @@ def mark_many_seen(post_keys: list[str]) -> None:
         conn.commit()
 
 
-def cleanup_old_seen(keep_days: int = 7) -> None:
+def _maintenance_due(key: str, interval: int, now: Optional[datetime] = None) -> bool:
+    """维护任务的节流闸：同一 key 在 interval 秒内只放行一次。"""
+    if interval <= 0:
+        return True
+    now = now or datetime.utcnow()
+    last = get_setting(f"maintenance:{key}")
+    if last:
+        try:
+            if (now - datetime.fromisoformat(last)).total_seconds() < interval:
+                return False
+        except ValueError:
+            pass
+    set_setting(f"maintenance:{key}", now.isoformat())
+    return True
+
+
+def cleanup_old_seen(keep_days: int = 7, interval: Optional[int] = None) -> None:
+    interval = config.MAINTENANCE_INTERVAL_SECONDS if interval is None else interval
+    if not _maintenance_due("seen", interval):
+        return
     cutoff = (datetime.utcnow() - timedelta(days=keep_days)).isoformat()
     with _posts_conn() as conn:
         conn.execute("DELETE FROM seen_posts WHERE seen_at < ?", (cutoff,))
@@ -504,7 +529,10 @@ def get_history(limit: int = 10) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def cleanup_old_notifications(keep_days: int = 30) -> None:
+def cleanup_old_notifications(keep_days: int = 30, interval: Optional[int] = None) -> None:
+    interval = config.MAINTENANCE_INTERVAL_SECONDS if interval is None else interval
+    if not _maintenance_due("notifications", interval):
+        return
     cutoff = (datetime.utcnow() - timedelta(days=keep_days)).isoformat()
     with _posts_conn() as conn:
         conn.execute("DELETE FROM notifications WHERE sent_at < ?", (cutoff,))
