@@ -23,6 +23,7 @@
   - 标题加价（`+200`、`溢价200`）识别为溢价而不是售价
   - 汇率只用于换算，不写进输出
   - 节日/促销名（黑五、Cyber Monday、双11 等）可作为购买日期，用于推算到期日与剩余价值；非本帖明写的日期标注“按节日推算”
+- AI 推送方式可配置：默认与原帖合并；关闭后先推原帖，再单独推 AI 分析
 - 结构化行情历史：`feed_items` 保存标题与摘要，供后续比价
 - 按月归档：热库只留近期数据，历史条目按 `first_seen` 月份写入 `data/archive/feed_items_YYYY-MM.db`；可配置保留 7 个月、3 年或永久
 - 范围查询：`/range` 和 `archive_cli.py` 可按时间范围查热库 + 归档；AI 比价历史也可单独限定天数
@@ -50,6 +51,7 @@ docker logs -f rsshub
 | `AI_MAX_TOKENS` | 8000 | 输出上限；推理型模型给少了会空输出 |
 | `AI_WEB_SEARCH` | true | 是否让模型联网搜索 |
 | `AI_MAX_BYTES` | 1250 | AI 正文上限（企业微信 2048 字节约束） |
+| `AI_COMBINE_PUSH` | true | AI 是否与原帖合并推送；`false` = 先推原帖，再单独推 AI |
 | `MAX_NOTIFICATIONS_PER_POLL` | 10 | 单轮最多推几条，超出走汇总 |
 | `SEEN_KEEP_DAYS` | 180 | 已见记录保留天数，需大于源 feed 窗口 |
 | `ARCHIVE_ENABLED` | true | 是否启用按月归档；关闭后回退为直接删除 |
