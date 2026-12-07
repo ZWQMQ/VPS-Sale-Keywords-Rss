@@ -5,6 +5,7 @@ import asyncio
 import html
 import logging
 import re
+from datetime import datetime, timedelta
 from typing import Optional
 
 from telegram import Update
@@ -12,6 +13,7 @@ from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
 import ai
+import archive
 import config
 import monitor
 import storage
@@ -460,6 +462,15 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     paused = storage.get_setting("paused") == "true"
     history = storage.get_history(limit=1000)
     ai_state = f"✅ {config.AI_MODEL}" if ai.is_enabled() else "❌ 未启用"
+    try:
+        info = storage.feed_archive_stats()
+        archive_line = (
+            f"归档：{len(info['archives'])} 个月 / {info['archive_rows']} 条 / "
+            f"{info['archive_bytes'] / 1024 / 1024:.1f} MB\n"
+            f"保留：{config.ARCHIVE_RETENTION}（热库 {config.FEED_HOT_KEEP_DAYS} 天）\n"
+        )
+    except Exception:
+        archive_line = "归档：读取失败\n"
     await update.message.reply_text(
         "<b>运行状态</b>\n\n"
         f"运行：{'⏸ 已暂停' if paused else '✅ 正常'}\n"
@@ -467,6 +478,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"订阅源：{len([s for s in config.SOURCES if s.get('enabled')])} 个\n"
         f"关键词：{len(enabled)}/{len(kws)} 启用\n"
         f"通知历史：{len(history)} 条\n"
+        f"{archive_line}"
         f"AI：{_esc(ai_state)}",
         parse_mode=ParseMode.HTML,
     )
@@ -508,6 +520,53 @@ async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             f"   <code>{_esc(r['keywords'])}</code> · {_esc(src)}"
         )
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+async def cmd_range(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """按时间范围查历史库（热库 + 按月归档）。"""
+    if not _authorized(update):
+        return
+    if not context.args:
+        await update.message.reply_text(
+            "用法：/range <起> [止] [源]\n"
+            "例：/range 2026-01 2026-03\n"
+            "    /range 2026-01-15 nodeseek"
+        )
+        return
+
+    since = context.args[0]
+    until = since
+    source = None
+    for arg in context.args[1:]:
+        if re.fullmatch(r"\d{4}-\d{2}(-\d{2})?", arg):
+            until = arg
+        else:
+            source = arg
+    try:
+        archive.range_bounds(since, until)
+    except ValueError:
+        await update.message.reply_text("时间格式：YYYY-MM 或 YYYY-MM-DD，且起始要早于结束")
+        return
+
+    total = storage.count_feed_items(since=since, until=until, source=source)
+    rows = storage.query_feed_items(since=since, until=until, source=source, limit=10)
+    if not total:
+        await update.message.reply_text(f"范围 {since} ~ {until} 没有记录")
+        return
+
+    lines = [
+        f"<b>{_esc(since)} ~ {_esc(until)}</b>（UTC）",
+        f"共 {total} 条，显示前 {len(rows)} 条",
+    ]
+    for r in rows:
+        lines.append(
+            f"• <a href=\"{_esc(r.get('link') or '')}\">"
+            f"{_esc((r.get('first_seen') or '')[:10])} "
+            f"[{_esc(r.get('source') or '')}] {_esc((r.get('title') or '')[:40])}</a>"
+        )
+    await update.message.reply_text(
+        "\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True
+    )
 
 
 async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -774,8 +833,18 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
                 if content:
                     post = {**post, "content": content}
                     logger.info("[正文] %s 字: %s", len(content), post["title"][:30])
-            # 历史池要大：行情靠全量库匹配，截断会漏同款
-            history_rows = storage.recent_feed_items(limit=5000)
+            # 历史池按 AI_HISTORY_DAYS 限定范围，可跨月查归档；
+            # 有型号 token 时先在 SQL 里筛，避免被最近几千条截断。
+            tokens = _history_tokens(post.get("title") or "")
+            since = None
+            if config.AI_HISTORY_DAYS > 0:
+                since = (datetime.utcnow() - timedelta(days=config.AI_HISTORY_DAYS)).isoformat()
+            history_rows = storage.query_feed_items(
+                since=since,
+                source=None if tokens else post.get("source"),
+                tokens=tokens or None,
+                limit=config.AI_HISTORY_MAX_ROWS,
+            )
             history_rows = [r for r in history_rows if r.get("link") != post.get("link")]
             history_rows = _filter_history(history_rows, post.get("title") or "", post.get("source"))
             history = _format_history(history_rows)
@@ -854,4 +923,18 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.info("轮询完成 — 推送 %d，汇总 %d", sent, len(overflow))
     storage.cleanup_old_seen(keep_days=config.SEEN_KEEP_DAYS)
     storage.cleanup_old_notifications(keep_days=30)
-    storage.cleanup_old_feed_items(keep_days=config.SEEN_KEEP_DAYS)
+    if config.ARCHIVE_ENABLED:
+        try:
+            stats = storage.archive_and_prune()
+        except Exception as exc:  # 归档失败不应影响下一轮推送
+            logger.error("归档失败: %s", exc)
+        else:
+            if stats.get("archived") or stats.get("purged"):
+                logger.info(
+                    "归档: %d 条 → %s；清理过期文件 %s",
+                    stats.get("archived", 0),
+                    stats.get("months") or "-",
+                    stats.get("purged") or "-",
+                )
+    else:
+        storage.cleanup_old_feed_items(keep_days=config.FEED_HOT_KEEP_DAYS)
