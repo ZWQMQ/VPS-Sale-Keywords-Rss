@@ -59,7 +59,7 @@ def main() -> int:
         return 2
 
     # 保证帖子库 schema 存在
-    storage.init_db()
+    storage.init_db(allow_legacy=True)
 
     old = sqlite3.connect(str(old_path))
     new = sqlite3.connect(str(new_path))

@@ -48,7 +48,7 @@ def _posts_conn():
         conn.close()
 
 
-def init_db() -> None:
+def init_db(allow_legacy: bool = False) -> None:
     if Path(config.DATABASE_PATH).resolve() == Path(config.POSTS_DB_PATH).resolve():
         raise ValueError("DATABASE_PATH 与 POSTS_DB_PATH 不能是同一个文件")
 
@@ -128,6 +128,20 @@ def init_db() -> None:
             """
         )
         conn.commit()
+
+    # 防止升级后忘记迁移：旧单库还有帖子表、而新帖子库还是空的
+    with _conn() as conn:
+        legacy = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'feed_items'"
+        ).fetchone()
+    if legacy and not allow_legacy:
+        with _posts_conn() as conn:
+            posts_rows = int(conn.execute("SELECT COUNT(*) FROM feed_items").fetchone()[0])
+        if posts_rows == 0:
+            raise RuntimeError(
+                "检测到旧单库结构（rsshub.db 里还有 feed_items），但 posts.db 为空。"
+                "请先停容器并运行：python migrate_split_db.py --apply"
+            )
 
 
 # ── Keywords（配置库） ────────────────────────────────────
@@ -487,6 +501,15 @@ def cleanup_old_notifications(keep_days: int = 30) -> None:
     cutoff = (datetime.utcnow() - timedelta(days=keep_days)).isoformat()
     with _posts_conn() as conn:
         conn.execute("DELETE FROM notifications WHERE sent_at < ?", (cutoff,))
+        conn.commit()
+
+
+def mark_notifications_ai(post_key: str) -> None:
+    """分开推送时，AI 消息送达后把该帖的通知记录标记为已用 AI。"""
+    with _posts_conn() as conn:
+        conn.execute(
+            "UPDATE notifications SET ai_used = 1 WHERE post_key = ?", (post_key,)
+        )
         conn.commit()
 
 
