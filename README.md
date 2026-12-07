@@ -48,7 +48,7 @@ docker logs -f rsshub
 | `ALLOWED_USER_ID` | - | 必填，你的 Telegram 数字 ID，只有它能用命令 |
 | `AI_BASE_URL` | - | OpenAI 兼容接口地址 |
 | `AI_API_KEY` | - | 接口密钥 |
-| `POLL_INTERVAL` | 60 | 轮询间隔（秒）；`.env.example` 示例 30 |
+| `POLL_INTERVAL` | 15 | 轮询间隔（秒） |
 | `DATABASE_PATH` | `data/rsshub.db` | 配置库：关键词、黑名单、运行设置 |
 | `POSTS_DB_PATH` | `data/posts.db` | 帖子库：feed_items、seen_posts、notifications |
 | `AI_MODEL` | `deepseek-chat` | 模型名，如 `gpt-4o-mini` |
