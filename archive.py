@@ -2,7 +2,7 @@
 
 热库（data/posts.db）只保留最近仍在 feed 里的条目：
 `last_seen` 超过 `FEED_HOT_KEEP_DAYS` 的条目，按 `first_seen` 所在月份
-写入 `data/archive/feed_items_YYYY-MM.db`，然后从热库删除。
+写入 `data/archive/YYYY/MM/feed_items.db`，然后从热库删除。
 
 查询时按时间范围打开对应的月份文件，与热库结果合并、按 `post_key` 去重。
 归档文件只读打开，互不影响；单个月份文件损坏不会拖垮其它月份。
@@ -210,13 +210,31 @@ def ensure_db(path: Path | str) -> Path:
 
 
 def archive_path(archive_dir: Path | str, month: str) -> Path:
+    """新布局：archive/YYYY/MM/feed_items.db，按年/月分文件夹。"""
+    month_start(month)  # 校验
+    year, mon = month.split("-")
+    return Path(archive_dir) / year / mon / "feed_items.db"
+
+
+def legacy_archive_path(archive_dir: Path | str, month: str) -> Path:
+    """旧布局：archive/feed_items_YYYY-MM.db（仅用于兼容/迁移）。"""
     month_start(month)  # 校验
     return Path(archive_dir) / f"feed_items_{month}.db"
+
+
+def archive_file(archive_dir: Path | str, month: str) -> Path:
+    """读取时优先新布局，找不到再回退旧布局；写入始终用新布局。"""
+    new = archive_path(archive_dir, month)
+    if new.exists():
+        return new
+    old = legacy_archive_path(archive_dir, month)
+    return old if old.exists() else new
 
 
 # ── 归档写入 ──────────────────────────────────────────────
 
 def _append_to_archive(archive_dir: Path | str, month: str, rows: list[tuple]) -> None:
+    _promote_legacy(archive_dir, month)
     path = archive_path(archive_dir, month)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=10)
@@ -232,6 +250,41 @@ def _append_to_archive(archive_dir: Path | str, month: str, rows: list[tuple]) -
         conn.close()
 
 
+def _promote_legacy(archive_dir: Path | str, month: str) -> None:
+    """把旧的平铺文件搬到 YYYY/MM/；两边都存在时合并后删除旧文件。"""
+    old = legacy_archive_path(archive_dir, month)
+    if not old.exists():
+        return
+    new = archive_path(archive_dir, month)
+    new.parent.mkdir(parents=True, exist_ok=True)
+    if not new.exists():
+        old.replace(new)
+        return
+
+    conn = sqlite3.connect(str(new), timeout=10)
+    try:
+        conn.execute("ATTACH DATABASE ? AS legacy", (str(old),))
+        conn.execute(
+            "INSERT OR REPLACE INTO main.feed_items SELECT * FROM legacy.feed_items"
+        )
+        conn.commit()
+        conn.execute("DETACH DATABASE legacy")
+    finally:
+        conn.close()
+    old.unlink(missing_ok=True)
+
+
+def migrate_layout(archive_dir: Path | str | None = None) -> list[str]:
+    """把所有旧的平铺归档文件迁移到年/月文件夹，返回迁移的月份。"""
+    directory = Path(archive_dir or config.ARCHIVE_DIR)
+    moved = []
+    for month in _archive_months(directory):
+        if legacy_archive_path(directory, month).exists():
+            _promote_legacy(directory, month)
+            moved.append(month)
+    return moved
+
+
 def archive_pending(
     db_path: Path | str | None = None,
     archive_dir: Path | str | None = None,
@@ -245,6 +298,7 @@ def archive_pending(
     """
     db_path = Path(db_path or config.POSTS_DB_PATH)
     archive_dir = Path(archive_dir or config.ARCHIVE_DIR)
+    migrate_layout(archive_dir)
     hot_keep_days = config.FEED_HOT_KEEP_DAYS if hot_keep_days is None else hot_keep_days
     batch_size = max(1, batch_size or config.ARCHIVE_BATCH_SIZE)
 
@@ -362,11 +416,15 @@ def _archive_months(archive_dir: Path | str) -> list[str]:
     directory = Path(archive_dir)
     if not directory.is_dir():
         return []
-    months = []
+    months: set[str] = set()
     for path in directory.glob("feed_items_????-??.db"):
         month = path.stem.replace("feed_items_", "")
         if _MONTH_RE.match(month):
-            months.append(month)
+            months.add(month)
+    for path in directory.glob("????/??/feed_items.db"):
+        month = f"{path.parent.parent.name}-{path.parent.name}"
+        if _MONTH_RE.match(month):
+            months.add(month)
     return sorted(months)
 
 
@@ -396,7 +454,7 @@ def query(
         m_end = month_end(month)
         if m_end <= _parse_iso(start) or m_start >= _parse_iso(end):
             continue
-        for row in _select(archive_path(archive_dir, month), start, end, source, tokens, limit):
+        for row in _select(archive_file(archive_dir, month), start, end, source, tokens, limit):
             merged.setdefault(row["post_key"], row)
 
     rows = sorted(merged.values(), key=lambda r: r["first_seen"], reverse=True)
@@ -416,7 +474,7 @@ def count(
     start, end = range_bounds(since, until)
 
     total = 0
-    paths = [db_path] + [archive_path(archive_dir, m) for m in _archive_months(archive_dir)]
+    paths = [db_path] + [archive_file(archive_dir, m) for m in _archive_months(archive_dir)]
     for path in paths:
         if not path.exists():
             continue
@@ -450,7 +508,8 @@ def purge_expired(
     deleted = []
     for month in _archive_months(archive_dir):
         if month_end(month) <= cutoff:
-            archive_path(archive_dir, month).unlink(missing_ok=True)
+            archive_file(archive_dir, month).unlink(missing_ok=True)
+            legacy_archive_path(archive_dir, month).unlink(missing_ok=True)
             deleted.append(month)
     return deleted
 
@@ -476,7 +535,7 @@ def stats(
         return info
 
     archives = [
-        {"month": month, **_one(archive_path(archive_dir, month))}
+        {"month": month, **_one(archive_file(archive_dir, month))}
         for month in sorted(_archive_months(archive_dir), reverse=True)
     ]
     return {
