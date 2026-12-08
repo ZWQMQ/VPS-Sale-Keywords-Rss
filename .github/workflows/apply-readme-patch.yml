@@ -1,0 +1,28 @@
+name: apply-readme-patch
+
+on:
+  push:
+    paths:
+      - '.github/workflows/apply-readme-patch.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+      - name: apply
+        run: |
+          set -e
+          git apply -v patch/readme.patch
+          grep -q '^## 部署（推荐：最新 Release）' README.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git rm -r -q patch .github/workflows/apply-readme-patch.yml
+          git commit -m "docs: 部署改为推荐使用最新 Release，补充分支约定"
+          git push origin HEAD:dev
