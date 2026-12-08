@@ -54,6 +54,32 @@ def _flood_active() -> bool:
     return time.time() < _flood_until
 
 
+async def _reply(update, text: str, max_retries: int = 3, **kwargs):
+    """回复命令。网络抖动/限流时重试，避免命令已生效却只回一句“执行失败”。"""
+    msg = getattr(update, "message", None) or getattr(update, "effective_message", None)
+    if msg is None:
+        return None
+    attempt = 0
+    while attempt < max_retries:
+        try:
+            return await msg.reply_text(text, **kwargs)
+        except RetryAfter as exc:
+            wait = _retry_after_seconds(exc)
+            if wait > 15:
+                _mark_flood(wait)
+                logger.warning("Telegram 限流 %ss，命令回执放弃发送", wait)
+                return None
+            await asyncio.sleep(wait)
+            continue
+        except Exception as exc:
+            attempt += 1
+            if attempt >= max_retries:
+                logger.error("命令回执发送失败（已重试 %d 次）: %s", max_retries, exc)
+                return None
+            await asyncio.sleep(2 ** attempt)
+    return None
+
+
 def _esc(text: str) -> str:
     return html.escape(str(text))
 
@@ -350,7 +376,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     srcs = "、".join(f"{s['name']}({s['key']})" for s in config.SOURCES if s.get("enabled"))
     ai_line = "开启" if ai.is_enabled() else "关闭"
-    await update.message.reply_text(
+    await _reply(update, 
         "🤖 <b>RSShub</b> — 多源 RSS 关键词监控 + AI 分析\n\n"
         f"<b>订阅源</b>：{_esc(srcs)}\n"
         f"<b>AI 分析</b>：{_esc(ai_line)}\n\n"
@@ -385,7 +411,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     args = context.args or []
     if not args:
-        await update.message.reply_text(
+        await _reply(update, 
             "用法：<code>/add &lt;关键词&gt; [源]</code>\n"
             "例：<code>/add 大盘</code>\n"
             "例：<code>/add 大盘 sbsb</code>\n"
@@ -395,7 +421,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     keyword = (args[0] if args else "").strip()
     if not keyword:
-        await update.message.reply_text("❌ 关键词不能为空", parse_mode=ParseMode.HTML)
+        await _reply(update, "❌ 关键词不能为空", parse_mode=ParseMode.HTML)
         return
     rest = [a.strip().lower() for a in args[1:]]
 
@@ -409,7 +435,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             continue
         else:
             valid_src = ", ".join(src["key"] for src in config.SOURCES)
-            await update.message.reply_text(
+            await _reply(update, 
                 f"❌ 无法识别 <code>{_esc(token)}</code>\n\n<b>源</b>：{_esc(valid_src)}",
                 parse_mode=ParseMode.HTML,
             )
@@ -422,7 +448,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ]
     if dup:
         covered = "全部源" if dup[0]["source"] is None else f"源={dup[0]['source']}"
-        await update.message.reply_text(
+        await _reply(update, 
             f"⚠️ 已存在：<code>{_esc(keyword)}</code>（{_esc(covered)}），无需重复添加",
             parse_mode=ParseMode.HTML,
         )
@@ -431,9 +457,9 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if storage.add_keyword(keyword, source=source, category=None):
         scope = [f"源={source}"] if source else []
         scope_text = f"（{'，'.join(scope)}）" if scope else "（全部）"
-        await update.message.reply_text(f"✅ 已添加：<code>{_esc(keyword)}</code> {_esc(scope_text)}", parse_mode=ParseMode.HTML)
+        await _reply(update, f"✅ 已添加：<code>{_esc(keyword)}</code> {_esc(scope_text)}", parse_mode=ParseMode.HTML)
     else:
-        await update.message.reply_text(f"⚠️ 已存在：<code>{_esc(keyword)}</code>", parse_mode=ParseMode.HTML)
+        await _reply(update, f"⚠️ 已存在：<code>{_esc(keyword)}</code>", parse_mode=ParseMode.HTML)
 
 
 async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -441,11 +467,11 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     args = context.args or []
     if not args:
-        await update.message.reply_text("用法：<code>/remove &lt;关键词&gt; [源]</code>", parse_mode=ParseMode.HTML)
+        await _reply(update, "用法：<code>/remove &lt;关键词&gt; [源]</code>", parse_mode=ParseMode.HTML)
         return
     keyword = (args[0] if args else "").strip()
     if not keyword:
-        await update.message.reply_text("❌ 关键词不能为空", parse_mode=ParseMode.HTML)
+        await _reply(update, "❌ 关键词不能为空", parse_mode=ParseMode.HTML)
         return
     rest = [a.strip().lower() for a in args[1:]]
 
@@ -456,7 +482,7 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         elif token in ("trade", "交易"):
             continue
         else:
-            await update.message.reply_text(
+            await _reply(update, 
                 f"❌ 无法识别 <code>{_esc(token)}</code>\n\n"
                 f"<b>源</b>：{_esc(', '.join(src['key'] for src in config.SOURCES))}",
                 parse_mode=ParseMode.HTML,
@@ -464,9 +490,9 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
     n = storage.remove_keyword(keyword, source=source)
     if n:
-        await update.message.reply_text(f"🗑 已删除 <code>{_esc(keyword)}</code>（{n} 条）", parse_mode=ParseMode.HTML)
+        await _reply(update, f"🗑 已删除 <code>{_esc(keyword)}</code>（{n} 条）", parse_mode=ParseMode.HTML)
     else:
-        await update.message.reply_text(f"❌ 未找到 <code>{_esc(keyword)}</code>", parse_mode=ParseMode.HTML)
+        await _reply(update, f"❌ 未找到 <code>{_esc(keyword)}</code>", parse_mode=ParseMode.HTML)
 
 
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -474,7 +500,7 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     kws = storage.list_keywords()
     if not kws:
-        await update.message.reply_text("暂无关键词，用 /add 添加")
+        await _reply(update, "暂无关键词，用 /add 添加")
         return
     lines = [f"<b>关键词规则（{len(kws)} 条）</b>\n"]
     for kw in kws:
@@ -487,7 +513,7 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         scope_text = f" [{'/'.join(scope)}]" if scope else " [全部]"
         mode = "" if kw["match_mode"] == "substring" else f" ({kw['match_mode']})"
         lines.append(f"{flag} <code>{_esc(kw['keyword'])}</code>{_esc(scope_text)}{mode}")
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    await _reply(update, "\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -495,7 +521,7 @@ async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     args = context.args or []
     if not args:
-        await update.message.reply_text(
+        await _reply(update, 
             "用法：<code>/block &lt;关键词&gt; [源]</code>\n"
             "例：<code>/block 骗子</code>\n"
             "例：<code>/block 套路 nodeloc</code>",
@@ -504,7 +530,7 @@ async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     keyword = args[0].strip()
     if not keyword:
-        await update.message.reply_text("❌ 关键词不能为空", parse_mode=ParseMode.HTML)
+        await _reply(update, "❌ 关键词不能为空", parse_mode=ParseMode.HTML)
         return
     source = None
     for token in (a.strip().lower() for a in args[1:]):
@@ -512,19 +538,19 @@ async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             source = token
         else:
             valid_src = ", ".join(src["key"] for src in config.SOURCES)
-            await update.message.reply_text(
+            await _reply(update, 
                 f"❌ 无法识别 <code>{_esc(token)}</code>\n\n<b>源</b>：{_esc(valid_src)}",
                 parse_mode=ParseMode.HTML,
             )
             return
     if storage.add_blacklist(keyword, source=source):
         scope_text = f"（源={source}）" if source else "（全部源）"
-        await update.message.reply_text(
+        await _reply(update, 
             f"🚫 已加入黑名单：<code>{_esc(keyword)}</code> {_esc(scope_text)}",
             parse_mode=ParseMode.HTML,
         )
     else:
-        await update.message.reply_text(
+        await _reply(update, 
             f"⚠️ 黑名单里已有：<code>{_esc(keyword)}</code>", parse_mode=ParseMode.HTML
         )
 
@@ -534,13 +560,13 @@ async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     args = context.args or []
     if not args:
-        await update.message.reply_text(
+        await _reply(update, 
             "用法：<code>/unblock &lt;关键词&gt; [源]</code>", parse_mode=ParseMode.HTML
         )
         return
     keyword = args[0].strip()
     if not keyword:
-        await update.message.reply_text("❌ 关键词不能为空", parse_mode=ParseMode.HTML)
+        await _reply(update, "❌ 关键词不能为空", parse_mode=ParseMode.HTML)
         return
     source = None
     for token in (a.strip().lower() for a in args[1:]):
@@ -548,19 +574,19 @@ async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             source = token
         else:
             valid_src = ", ".join(src["key"] for src in config.SOURCES)
-            await update.message.reply_text(
+            await _reply(update, 
                 f"❌ 无法识别 <code>{_esc(token)}</code>\n\n<b>源</b>：{_esc(valid_src)}",
                 parse_mode=ParseMode.HTML,
             )
             return
     n = storage.remove_blacklist(keyword, source=source)
     if n:
-        await update.message.reply_text(
+        await _reply(update, 
             f"🗑 已移出黑名单：<code>{_esc(keyword)}</code>（{n} 条）",
             parse_mode=ParseMode.HTML,
         )
     else:
-        await update.message.reply_text(
+        await _reply(update, 
             f"❌ 黑名单里没有 <code>{_esc(keyword)}</code>", parse_mode=ParseMode.HTML
         )
 
@@ -570,7 +596,7 @@ async def cmd_blocks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     rules = storage.list_blacklist()
     if not rules:
-        await update.message.reply_text("黑名单为空，用 /block 添加")
+        await _reply(update, "黑名单为空，用 /block 添加")
         return
     lines = [f"<b>黑名单（{len(rules)} 条）</b>\n"]
     for r in rules:
@@ -578,7 +604,7 @@ async def cmd_blocks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         scope = f" [{r['source']}]" if r["source"] else " [全部]"
         mode = "" if r["match_mode"] == "substring" else f" ({r['match_mode']})"
         lines.append(f"{flag} <code>{_esc(r['keyword'])}</code>{_esc(scope)}{mode}")
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    await _reply(update, "\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def cmd_sources(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -588,7 +614,7 @@ async def cmd_sources(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     for s in config.SOURCES:
         state = "✅" if s.get("enabled") else "⏸"
         lines.append(f"{state} <b>{_esc(s['name'])}</b>（<code>{_esc(s['key'])}</code>）\n   {_esc(s['feed_url'])}")
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    await _reply(update, "\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -608,7 +634,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
     except Exception:
         archive_line = "归档：读取失败\n"
-    await update.message.reply_text(
+    await _reply(update, 
         "<b>运行状态</b>\n\n"
         f"运行：{'⏸ 已暂停' if paused else '✅ 正常'}\n"
         f"轮询：{config.POLL_INTERVAL}s\n"
@@ -625,14 +651,14 @@ async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         return
     storage.set_setting("paused", "true")
-    await update.message.reply_text("⏸ 已暂停推送（仍会标记已读）")
+    await _reply(update, "⏸ 已暂停推送（仍会标记已读）")
 
 
 async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         return
     storage.set_setting("paused", "false")
-    await update.message.reply_text("✅ 已恢复推送")
+    await _reply(update, "✅ 已恢复推送")
 
 
 async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -646,7 +672,7 @@ async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             pass
     rows = storage.get_history(limit=limit)
     if not rows:
-        await update.message.reply_text("暂无通知记录")
+        await _reply(update, "暂无通知记录")
         return
     lines = [f"<b>最近 {len(rows)} 条通知</b>\n"]
     for r in rows:
@@ -656,7 +682,7 @@ async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             f"{flag} <a href=\"{r['link']}\">{_esc(r['title'][:40])}</a>\n"
             f"   <code>{_esc(r['keywords'])}</code> · {_esc(src)}"
         )
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    await _reply(update, "\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
 
 async def cmd_range(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -664,7 +690,7 @@ async def cmd_range(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         return
     if not context.args:
-        await update.message.reply_text(
+        await _reply(update, 
             "用法：/range <起> [止] [源]\n"
             "例：/range 2026-01 2026-03\n"
             "    /range 2026-01-15 nodeseek"
@@ -682,13 +708,13 @@ async def cmd_range(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         archive.range_bounds(since, until)
     except ValueError:
-        await update.message.reply_text("时间格式：YYYY-MM 或 YYYY-MM-DD，且起始要早于结束")
+        await _reply(update, "时间格式：YYYY-MM 或 YYYY-MM-DD，且起始要早于结束")
         return
 
     total = storage.count_feed_items(since=since, until=until, source=source)
     rows = storage.query_feed_items(since=since, until=until, source=source, limit=10)
     if not total:
-        await update.message.reply_text(f"范围 {since} ~ {until} 没有记录")
+        await _reply(update, f"范围 {since} ~ {until} 没有记录")
         return
 
     lines = [
@@ -701,7 +727,7 @@ async def cmd_range(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"{_esc((r.get('first_seen') or '')[:10])} "
             f"[{_esc(r.get('source') or '')}] {_esc((r.get('title') or '')[:40])}</a>"
         )
-    await update.message.reply_text(
+    await _reply(update, 
         "\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True
     )
 
@@ -710,7 +736,7 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         return
     if not ai.is_enabled():
-        await update.message.reply_text(
+        await _reply(update, 
             "AI 分析未启用。需在 .env 设置：\n"
             "<code>AI_ENABLED=true</code>\n"
             "<code>AI_BASE_URL=https://api.deepseek.com/v1</code>\n"
@@ -721,7 +747,7 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     key = config.AI_API_KEY
     masked = (key[:6] + "…" + key[-4:]) if len(key) > 12 else "***"
-    await update.message.reply_text(
+    await _reply(update, 
         "<b>AI 配置</b>\n\n"
         f"状态：✅ 启用\n"
         f"地址：<code>{_esc(config.AI_BASE_URL)}</code>\n"
@@ -738,7 +764,7 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_aitest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         return
-    msg = await update.message.reply_text("⏳ 测试中…")
+    msg = await _reply(update, "⏳ 测试中…")
     ok, detail = await ai.test_connection()
     await msg.edit_text(("✅ " if ok else "❌ ") + detail)
 
@@ -747,13 +773,13 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not _authorized(update):
         return
     if not context.args:
-        await update.message.reply_text("用法：<code>/analyze &lt;标题或描述&gt;</code>", parse_mode=ParseMode.HTML)
+        await _reply(update, "用法：<code>/analyze &lt;标题或描述&gt;</code>", parse_mode=ParseMode.HTML)
         return
     if not ai.is_enabled():
-        await update.message.reply_text("AI 未启用")
+        await _reply(update, "AI 未启用")
         return
     text = " ".join(context.args)
-    msg = await update.message.reply_text("⏳ AI 分析中…")
+    msg = await _reply(update, "⏳ AI 分析中…")
     result = await ai.analyze({"title": text, "summary": "", "category": "", "source_name": ""})
     if result:
         await msg.edit_text(result[:4000])
@@ -765,13 +791,13 @@ async def cmd_testhook(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not _authorized(update):
         return
     if not webhook.is_configured():
-        await update.message.reply_text("未配置 webhook")
+        await _reply(update, "未配置 webhook")
         return
     result = await webhook.send_all("🔔 RSShub webhook 测试")
     lines = ["<b>Webhook 测试</b>\n"]
     for name, ok in result.items():
         lines.append(f"{'✅' if ok else '❌'} {_esc(name)}")
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    await _reply(update, "\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 # -- Poll job --
