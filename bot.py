@@ -349,7 +349,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         return
     srcs = "、".join(f"{s['name']}({s['key']})" for s in config.SOURCES if s.get("enabled"))
-    ai_line = f"开启（{config.AI_MODEL}）" if ai.is_enabled() else "关闭"
+    ai_line = "开启" if ai.is_enabled() else "关闭"
     await update.message.reply_text(
         "🤖 <b>RSShub</b> — 多源 RSS 关键词监控 + AI 分析\n\n"
         f"<b>订阅源</b>：{_esc(srcs)}\n"
