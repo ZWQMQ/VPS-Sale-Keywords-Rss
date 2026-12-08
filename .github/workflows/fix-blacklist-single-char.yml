@@ -1,0 +1,32 @@
+name: fix-blacklist-single-char
+
+on:
+  push:
+    paths:
+      - '.github/workflows/fix-blacklist-single-char.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+      - name: apply
+        env:
+          PATCH_B64: "LS0tIGEvbW9uaXRvci5weQorKysgYi9tb25pdG9yLnB5CkBAIC0yODIsOCArMjgyLDEzIEBACiAKIAogZGVmIGlzX2JsYWNrbGlzdGVkKHBvc3Q6IGRpY3QsIGJsYWNrbGlzdDogbGlzdFtkaWN0XSkgLT4gT3B0aW9uYWxbc3RyXToKLSAgICAiIiLlkb3kuK3pu5HlkI3ljZXliJnov5Tlm57lkb3kuK3nmoTor43vvIzlkKbliJkgTm9uZeOAgnRpdGxlICsgc3VtbWFyeSDkuIDotbfljLnphY3jgIIiIiIKLSAgICBoYXlzdGFjayA9IChwb3N0LmdldCgidGl0bGUiKSBvciAiIikgKyAiICIgKyAocG9zdC5nZXQoInN1bW1hcnkiKSBvciAiIikKKyAgICAiIiLlkb3kuK3pu5HlkI3ljZXliJnov5Tlm57lkb3kuK3nmoTor43vvIzlkKbliJkgTm9uZeOAggorCisgICAg5q2j5paH5Lmf5Y+C5LiO5Yy56YWN77yM5L2G5Y2V5a2X5Lit5paH77yI5aaC44CM5pS244CN77yJ5Y+q55yL5qCH6aKY77yaCisgICAg5q2j5paH6YeM55qE44CM5o6l5pS25pa544CN44CM5Zue5pS244CN6L+Z57G76K+N5Lya5oqK5q2j5bi45Ye65ZSu5biW6K+v5p2A44CCCisgICAgIiIiCisgICAgdGl0bGUgPSBwb3N0LmdldCgidGl0bGUiKSBvciAiIgorICAgIGJvZHkgPSB0aXRsZSArICIgIiArIChwb3N0LmdldCgic3VtbWFyeSIpIG9yICIiKQogICAgIGZvciBydWxlIGluIGJsYWNrbGlzdDoKICAgICAgICAgaWYgbm90IHJ1bGUuZ2V0KCJlbmFibGVkIiwgVHJ1ZSk6CiAgICAgICAgICAgICBjb250aW51ZQpAQCAtMjkzLDYgKzI5OCw4IEBACiAgICAgICAgIGtleXdvcmQgPSAocnVsZS5nZXQoImtleXdvcmQiKSBvciAiIikuc3RyaXAoKQogICAgICAgICBpZiBub3Qga2V5d29yZDoKICAgICAgICAgICAgIGNvbnRpbnVlCi0gICAgICAgIGlmIG1hdGNoZXMoaGF5c3RhY2ssIGtleXdvcmQsIHJ1bGUuZ2V0KCJtYXRjaF9tb2RlIikgb3IgInN1YnN0cmluZyIpOgorICAgICAgICBtb2RlID0gcnVsZS5nZXQoIm1hdGNoX21vZGUiKSBvciAic3Vic3RyaW5nIgorICAgICAgICB0aXRsZV9vbmx5ID0gbW9kZSA9PSAic3Vic3RyaW5nIiBhbmQgbGVuKGtleXdvcmQpID09IDEgYW5kIG5vdCBrZXl3b3JkLmlzYXNjaWkoKQorICAgICAgICBpZiBtYXRjaGVzKHRpdGxlIGlmIHRpdGxlX29ubHkgZWxzZSBib2R5LCBrZXl3b3JkLCBtb2RlKToKICAgICAgICAgICAgIHJldHVybiBrZXl3b3JkCiAgICAgcmV0dXJuIE5vbmUK"
+        run: |
+          set -e
+          echo "$PATCH_B64" | base64 -d > /tmp/mon.patch
+          git apply -v /tmp/mon.patch
+          grep -q 'title_only' monitor.py
+          python3 -m py_compile monitor.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add monitor.py
+          git rm -r -q .github/workflows/fix-blacklist-single-char.yml
+          git commit -m "fix(blacklist): 单字中文黑名单只看标题，避免「接收方」误杀出售帖"
+          git push origin HEAD:dev
