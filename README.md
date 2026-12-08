@@ -29,6 +29,7 @@
 - 结构化行情历史：`feed_items` 保存每次拉到的标题与摘要（含未命中），供后续比价
 - 按月归档：热库只留近期数据，历史条目按 `first_seen` 月份写入 `data/archive/YYYY/MM/feed_items.db`；可配置保留 7 个月、3 年或永久
 - 可选的归档频率：`hourly` / `daily` / `weekly` / `monthly`（自然月）或自定义秒数
+- **溢价榜**：从最近的推送里挑出「溢价最离谱」的帖子，按天/周定时汇报；`/rank on|off|now` 随时开关和预览
 - 范围查询：`/range` 和 `archive_cli.py` 可按时间范围查热库 + 归档；AI 比价历史也可单独限定天数
 - 数据库拆分：配置库（关键词/黑名单/设置）与帖子库（feed_items/seen/notifications）分开，备份和归档互不影响
 - 推送失败重试、单轮条数上限、溢出汇总
@@ -95,6 +96,21 @@ docker logs -f rsshub
 | `AI_HISTORY_DAYS` | 180 | AI 比价历史范围（天），`0` = 不限 |
 | `AI_HISTORY_MAX_ROWS` | 5000 | 单次历史查询上限 |
 
+### 溢价榜
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RANK_ENABLED` | false | 是否开启；运行时也可用 `/rank on` 打开 |
+| `RANK_SCHEDULE` | weekly | 频率：`daily` / `weekly`，也可直接写秒数（至少 3600） |
+| `RANK_TIME` | 09:00 | 汇报时间（北京时间 `HH:MM`） |
+| `RANK_WEEKDAY` | 1 | `weekly` 的星期，1=周一 … 7=周日 |
+| `RANK_TOP_N` | 5 | 榜单取前几名 |
+| `RANK_MIN_PREMIUM` | 50 | 溢价低于此金额不计入，过滤噪音 |
+| `RANK_WINDOW_DAYS` | 0 | 统计窗口（天），`0` = 按频率自动（daily 1 天 / weekly 7 天） |
+
+榜单只读 `notifications` 表里的标题，用正则识别「溢价400」「[+200]」「剩余价值+90」等写法，
+**不调用 AI，零额外成本**；「剩余价值90元出」这种按原价卖的帖子不会被误判成溢价。
+
 ## 命令
 
 ```
@@ -115,6 +131,11 @@ docker logs -f rsshub
 /range <起> [止] [源]  按时间范围查历史（热库 + 归档）
 /sources              订阅源详情
 /testhook             测试 webhook 连通性
+
+【溢价榜】
+/rank                 查看开关与频率
+/rank on / off        开启或关闭定时汇报
+/rank now             立即生成一份榜单（不改调度）
 
 【AI】
 /ai                   查看 AI 配置
@@ -202,6 +223,7 @@ AI 分析失败 HTTP 429: ...
 - **短词要词边界**：`rn`、`ccs`、`cdt` 这类不超过 3 个字母的英文关键词必须独立成词，不会命中 `torna**rn**o`、`beauha**rn**ois` 里的片段。
 - **4 位品牌词按包含匹配**：`halo`、`wawo` 这类 4 位品牌词不加词边界，因此 `halocloud`、`wawo59` 能命中；`greencloud` 等更长品牌词同样按包含匹配。
 - **中文品牌可识别**：`绿云`、`搬瓦工` 等中文品牌与 `hosthatch`、`racknerd` 等英文品牌同等对待，用于匹配本地行情历史。
+- **单字黑名单只看标题**：`收` 这类单字中文黑名单只在标题里判定，正文里的「接收方」「回收」不会把正常出售帖误杀；多字规则仍按标题 + 正文匹配。
 
 
 ## 目录
@@ -214,6 +236,7 @@ ai.py       AI 分析与输出清洗
 storage.py  SQLite 存储
 archive.py  feed_items 按月归档与范围查询
 archive_cli.py  归档维护 / 查询 CLI
+rank.py     溢价榜：解析溢价、排序、定时汇报
 migrate_split_db.py  单库 → 配置库 + 帖子库迁移
 webhook.py  企业微信/通用 webhook 转发
 ```
