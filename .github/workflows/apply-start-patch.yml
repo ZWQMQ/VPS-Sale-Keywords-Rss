@@ -1,0 +1,29 @@
+name: apply-start-patch
+
+on:
+  push:
+    paths:
+      - '.github/workflows/apply-start-patch.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+      - name: apply
+        run: |
+          set -e
+          git apply -v patch/start.patch
+          python3 -m py_compile bot.py
+          ! grep -q 'AI_MODEL' <(sed -n '352p' bot.py)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bot.py
+          git rm -r -q patch .github/workflows/apply-start-patch.yml
+          git commit -m "fix(start): /start 不再显示 AI 模型名"
+          git push origin HEAD:dev
