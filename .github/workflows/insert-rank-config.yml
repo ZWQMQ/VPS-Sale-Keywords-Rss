@@ -1,0 +1,33 @@
+name: insert-rank-config
+
+on:
+  push:
+    paths:
+      - '.github/workflows/insert-rank-config.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/weekly-rank
+      - name: insert config block
+        env:
+          BLOCK_B64: "CiMg4pSA4pSAIOa6ouS7t+amnCDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIAKIyDku47mnIDov5HnmoTmjqjpgIHph4zmjJHmuqLku7fmnIDnprvosLHnmoTluJblrZDvvIzlrprml7bmsYfmiqUKUkFOS19FTkFCTEVEOiBib29sID0gX2Jvb2woIlJBTktfRU5BQkxFRCIsIEZhbHNlKQojIGRhaWx5IC8gd2Vla2x5IC8g55u05o6l5YaZ56eS5pWwClJBTktfU0NIRURVTEU6IHN0ciA9IG9zLmdldGVudigiUkFOS19TQ0hFRFVMRSIsICJ3ZWVrbHkiKS5zdHJpcCgpLmxvd2VyKCkKIyDmsYfmiqXml7bpl7TvvIjljJfkuqzml7bpl7QgSEg6TU3vvIkKUkFOS19USU1FOiBzdHIgPSBvcy5nZXRlbnYoIlJBTktfVElNRSIsICIwOTowMCIpLnN0cmlwKCkKIyB3ZWVrbHkg55qE5pif5pyf77yaMT3lkajkuIAg4oCmIDc95ZGo5pelClJBTktfV0VFS0RBWTogaW50ID0gaW50KG9zLmdldGVudigiUkFOS19XRUVLREFZIiwgIjEiKSkKUkFOS19UT1BfTjogaW50ID0gaW50KG9zLmdldGVudigiUkFOS19UT1BfTiIsICI1IikpCiMg5rqi5Lu35L2O5LqO6L+Z5Liq6YeR6aKd5LiN6K6h5YWl5qac5Y2VClJBTktfTUlOX1BSRU1JVU06IGludCA9IGludChvcy5nZXRlbnYoIlJBTktfTUlOX1BSRU1JVU0iLCAiNTAiKSkKIyDnu5/orqHnqpflj6PvvIjlpKnvvInvvIwwID0g5oyJ6aKR546H6Ieq5Yqo77yIZGFpbHkgMSDlpKnvvIzlhbbkvZkgNyDlpKnvvIkKUkFOS19XSU5ET1dfREFZUzogaW50ID0gaW50KG9zLmdldGVudigiUkFOS19XSU5ET1dfREFZUyIsICIwIikpCg=="
+        run: |
+          set -e
+          echo "$BLOCK_B64" | base64 -d > /tmp/rank_block.txt
+          grep -q '^RANK_ENABLED' config.py && echo 'already there' || sed -i '/^MAINTENANCE_INTERVAL_SECONDS:/r /tmp/rank_block.txt' config.py
+          grep -q '^RANK_ENABLED' config.py
+          grep -q '^RANK_WINDOW_DAYS' config.py
+          python3 -m py_compile config.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add config.py
+          git rm -r -q .github/workflows/apply-rank-config.yml .github/workflows/insert-rank-config.yml
+          git commit -m "feat(rank): 新增 RANK_* 配置项"
+          git push origin HEAD:feat/weekly-rank
