@@ -32,6 +32,9 @@
 - 范围查询：`/range` 和 `archive_cli.py` 可按时间范围查热库 + 归档；AI 比价历史也可单独限定天数
 - 数据库拆分：配置库（关键词/黑名单/设置）与帖子库（feed_items/seen/notifications）分开，备份和归档互不影响
 - 推送失败重试、单轮条数上限、溢出汇总
+- **Telegram 限流自动让路**：收到 `RetryAfter` 时，短等（≤15s）后继续发；等待过长则本轮延后，不占用重试次数，也不会把帖子误标已见
+- **SQLite WAL + 必要索引**：15s 轮询写入与归档、范围查询不互斥，避免 `database is locked`
+- **维护任务节流**：`seen_posts` / `notifications` 清理按 `MAINTENANCE_INTERVAL_SECONDS` 执行，成功后才会记账
 - 每源独立基线，新增源不会补推历史帖
 
 ## 快速开始
@@ -60,6 +63,7 @@ docker logs -f rsshub
 | `AI_COMBINE_PUSH` | true | AI 是否与原帖合并推送；`false` = 先推原帖，再单独推 AI |
 | `MAX_NOTIFICATIONS_PER_POLL` | 10 | 单轮最多推几条，超出走汇总 |
 | `SEEN_KEEP_DAYS` | 180 | 已见记录保留天数，需大于源 feed 窗口 |
+| `PUSH_MAX_RETRIES` | 3 | 推送失败最多重试几轮，超过后放弃并标已见（Telegram 限流不计入） |
 | `ARCHIVE_ENABLED` | true | 是否启用按月归档；关闭后回退为直接删除 |
 | `ARCHIVE_DIR` | `data/archive` | 归档目录，位于 `./data` 下会随 bind mount 持久化 |
 | `ARCHIVE_RETENTION` | `7m` | 归档保留：`7m` / `3y` / `180d` / `forever` |
@@ -145,6 +149,31 @@ docker compose up -d
 如果校验不通过会保留旧表。加 `--keep-old` 可以只复制不删除。
 如果跳过迁移直接启动，程序会检测到旧库里的 `feed_items` 而拒绝启动，避免空帖子库导致重复推送。
 配置库备份会写到 `data/backups/`。
+
+## 可靠性
+
+**推送失败与限流**
+
+- 普通发送异常：按 `2^N` 秒退避重试，本轮内最多 `PUSH_MAX_RETRIES` 次；仍失败则下轮再试，累计到上限后标已见并放弃该帖。
+- Telegram 限流（`RetryAfter`）：等待 ≤15 秒时直接等到点重发，且**不消耗**重试次数；等待超过 15 秒时本轮放弃，进入限流窗口，窗口内所有失败都**不累计**重试次数，避免帖子被“重试到放弃”而静默丢失。
+
+**AI 失败可见性**
+
+AI 返回空时不会静默跳过，日志里能看到具体原因：
+
+```text
+AI 请求未拿到响应体，放弃: <标题>
+AI 输出清洗后为空，丢弃: <标题>
+AI 输出缺少段标，丢弃: ...
+AI 分析失败 HTTP 429: ...
+[AI] 未生成分析，仅保留原帖推送: <标题>
+```
+
+**数据一致性**
+
+- 归档“先写归档、再删热库”，中途失败最多产生重复，查询时按 `post_key` 去重，不会丢数据。
+- 两个库都启用 WAL，配置库 `busy_timeout` 10 秒、帖子库 15 秒。
+- 清理任务的时间戳只在事务提交成功后写入，失败不会导致接下来一小时都被跳过。
 
 ## 匹配规则
 
