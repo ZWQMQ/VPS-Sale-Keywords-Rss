@@ -67,6 +67,21 @@ ARCHIVE_SCHEDULE, ARCHIVE_INTERVAL_SECONDS = _resolve_archive_schedule(ARCHIVE_S
 ARCHIVE_BATCH_SIZE: int = int(os.getenv("ARCHIVE_BATCH_SIZE", "5000"))
 # 常规清理（seen_posts / notifications）的执行间隔：避免每轮轮询都写库
 MAINTENANCE_INTERVAL_SECONDS: int = int(os.getenv("MAINTENANCE_INTERVAL_SECONDS", "3600"))
+
+# ── 溢价榜 ───────────────────────────────────────────────
+# 从最近的推送里挑溢价最离谱的帖子，定时汇报
+RANK_ENABLED: bool = _bool("RANK_ENABLED", False)
+# daily / weekly / 直接写秒数
+RANK_SCHEDULE: str = os.getenv("RANK_SCHEDULE", "weekly").strip().lower()
+# 汇报时间（北京时间 HH:MM）
+RANK_TIME: str = os.getenv("RANK_TIME", "09:00").strip()
+# weekly 的星期：1=周一 … 7=周日
+RANK_WEEKDAY: int = int(os.getenv("RANK_WEEKDAY", "1"))
+RANK_TOP_N: int = int(os.getenv("RANK_TOP_N", "5"))
+# 溢价低于这个金额不计入榜单
+RANK_MIN_PREMIUM: int = int(os.getenv("RANK_MIN_PREMIUM", "50"))
+# 统计窗口（天），0 = 按频率自动（daily 1 天，其余 7 天）
+RANK_WINDOW_DAYS: int = int(os.getenv("RANK_WINDOW_DAYS", "0"))
 # 热库保留天数：必须长于任一源 feed 的窗口（LowEndTalk 当前约 95 天）
 FEED_HOT_KEEP_DAYS: int = int(os.getenv("FEED_HOT_KEEP_DAYS", str(SEEN_KEEP_DAYS)))
 # 同一帖子 last_seen 的刷新间隔（秒）：避免每轮都重写全部 feed 行

@@ -6,6 +6,7 @@ from telegram.ext import Application, CommandHandler
 import archive
 import bot
 import config
+import rank
 import storage
 
 
@@ -66,6 +67,7 @@ def main() -> None:
     app.add_handler(CommandHandler("ai", bot.cmd_ai))
     app.add_handler(CommandHandler("aitest", bot.cmd_aitest))
     app.add_handler(CommandHandler("analyze", bot.cmd_analyze))
+    app.add_handler(CommandHandler("rank", rank.cmd_rank))
     app.add_error_handler(bot.on_error)
 
     app.job_queue.run_repeating(
@@ -74,6 +76,8 @@ def main() -> None:
         first=5,
         name="rss_poll",
     )
+    # 溢价榜：每 60 秒看一眼是否到点，到点才发
+    app.job_queue.run_repeating(rank.tick, interval=60, first=20, name="rank_tick")
 
     log.info("Bot 启动 — user_id=%d  间隔=%ds", config.ALLOWED_USER_ID, config.POLL_INTERVAL)
     app.run_polling(drop_pending_updates=True)
