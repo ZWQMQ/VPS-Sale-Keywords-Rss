@@ -282,8 +282,13 @@ def matches(title: str, keyword: str, match_mode: str = "substring") -> bool:
 
 
 def is_blacklisted(post: dict, blacklist: list[dict]) -> Optional[str]:
-    """命中黑名单则返回命中的词，否则 None。title + summary 一起匹配。"""
-    haystack = (post.get("title") or "") + " " + (post.get("summary") or "")
+    """命中黑名单则返回命中的词，否则 None。
+
+    正文也参与匹配，但单字中文（如「收」）只看标题：
+    正文里的「接收方」「回收」这类词会把正常出售帖误杀。
+    """
+    title = post.get("title") or ""
+    body = title + " " + (post.get("summary") or "")
     for rule in blacklist:
         if not rule.get("enabled", True):
             continue
@@ -293,6 +298,8 @@ def is_blacklisted(post: dict, blacklist: list[dict]) -> Optional[str]:
         keyword = (rule.get("keyword") or "").strip()
         if not keyword:
             continue
-        if matches(haystack, keyword, rule.get("match_mode") or "substring"):
+        mode = rule.get("match_mode") or "substring"
+        title_only = mode == "substring" and len(keyword) == 1 and not keyword.isascii()
+        if matches(title if title_only else body, keyword, mode):
             return keyword
     return None
