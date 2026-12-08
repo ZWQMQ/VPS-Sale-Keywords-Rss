@@ -23,6 +23,7 @@ def _conn():
     """配置库连接：关键词、黑名单、运行设置。"""
     conn = sqlite3.connect(config.DATABASE_PATH)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=10000")
     try:
         yield conn
         conn.commit()
@@ -38,6 +39,7 @@ def _posts_conn():
     """帖子库连接：feed_items、seen_posts、notifications。"""
     conn = sqlite3.connect(config.POSTS_DB_PATH)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=15000")
     try:
         yield conn
         conn.commit()
@@ -125,9 +127,19 @@ def init_db(allow_legacy: bool = False) -> None:
             CREATE INDEX IF NOT EXISTS idx_feed_items_first_seen ON feed_items(first_seen);
             CREATE INDEX IF NOT EXISTS idx_seen_posts_seen_at ON seen_posts(seen_at);
             CREATE INDEX IF NOT EXISTS idx_notifications_sent_at ON notifications(sent_at);
+            CREATE INDEX IF NOT EXISTS idx_notifications_post_key ON notifications(post_key);
             """
         )
         conn.commit()
+
+    # WAL：读写不互斥，避免 15s 轮询写入与归档/范围查询抢整库锁
+    for path in (config.DATABASE_PATH, config.POSTS_DB_PATH):
+        try:
+            with sqlite3.connect(path) as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.commit()
+        except sqlite3.DatabaseError:
+            pass
 
     # 防止升级后忘记迁移：旧单库还有帖子表、而新帖子库还是空的
     with _conn() as conn:
@@ -460,7 +472,7 @@ def mark_many_seen(post_keys: list[str]) -> None:
 
 
 def _maintenance_due(key: str, interval: int, now: Optional[datetime] = None) -> bool:
-    """维护任务的节流闸：同一 key 在 interval 秒内只放行一次。"""
+    """维护任务的节流闸：同一 key 在 interval 秒内只放行一次（只判断，不记账）。"""
     if interval <= 0:
         return True
     now = now or datetime.utcnow()
@@ -471,8 +483,12 @@ def _maintenance_due(key: str, interval: int, now: Optional[datetime] = None) ->
                 return False
         except ValueError:
             pass
-    set_setting(f"maintenance:{key}", now.isoformat())
     return True
+
+
+def _mark_maintenance(key: str) -> None:
+    """清理成功后再记账，失败不会被跳过一小时。"""
+    set_setting(f"maintenance:{key}", datetime.utcnow().isoformat())
 
 
 def cleanup_old_seen(keep_days: int = 7, interval: Optional[int] = None) -> None:
@@ -483,6 +499,7 @@ def cleanup_old_seen(keep_days: int = 7, interval: Optional[int] = None) -> None
     with _posts_conn() as conn:
         conn.execute("DELETE FROM seen_posts WHERE seen_at < ?", (cutoff,))
         conn.commit()
+    _mark_maintenance("seen")
 
 
 # ── Notifications（帖子库） ──────────────────────────────
@@ -537,6 +554,7 @@ def cleanup_old_notifications(keep_days: int = 30, interval: Optional[int] = Non
     with _posts_conn() as conn:
         conn.execute("DELETE FROM notifications WHERE sent_at < ?", (cutoff,))
         conn.commit()
+    _mark_maintenance("notifications")
 
 
 def count_notifications() -> int:
