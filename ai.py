@@ -350,7 +350,7 @@ def _build_user_prompt(post: dict, fx: str, today: str, history: str = "") -> st
 
 
 async def analyze(post: dict, history: str = "") -> Optional[str]:
-    """返回分析文本；失败返回 None（不抛异常，不影响推送）。"""
+    """返回分析文本；失败返回 None（失败原因会记日志，不抛异常）。"""
     if not is_enabled():
         return None
 
@@ -394,6 +394,7 @@ async def analyze(post: dict, history: str = "") -> Optional[str]:
                     )
                     return None
             if body is None:
+                logger.warning("AI 请求未拿到响应体，放弃: %s", str(post.get("title") or "")[:40])
                 return None
             import json
             data = json.loads(body)
@@ -423,6 +424,7 @@ async def analyze(post: dict, history: str = "") -> Optional[str]:
             content = _layout_market(content)
             content = _strip_tail_punct(content)
             if not content:
+                logger.warning("AI 输出清洗后为空，丢弃: %s", str(post.get("title") or "")[:40])
                 return None
             limit = config.AI_MAX_BYTES
             if limit > 0 and len(content.encode("utf-8")) > limit:
