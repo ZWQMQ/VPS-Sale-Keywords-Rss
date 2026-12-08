@@ -1,0 +1,40 @@
+name: fix-rank-blankline
+
+on:
+  push:
+    paths:
+      - '.github/workflows/fix-rank-blankline.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/weekly-rank
+      - name: patch
+        env:
+          OLD_B64: "Ii9yYW5rIOKAlCDmuqLku7fmppzvvIhvbi9vZmYvbm9377yJXG4i"
+          NEW_B64: "Ii9yYW5rIOKAlCDmuqLku7fmppzvvIhvbi9vZmYvbm9377yJXG5cbiI="
+        run: |
+          set -e
+          python3 - <<'PY'
+          import base64, os, pathlib
+          old = base64.b64decode(os.environ['OLD_B64']).decode()
+          new = base64.b64decode(os.environ['NEW_B64']).decode()
+          p = pathlib.Path('bot.py')
+          s = p.read_text(encoding='utf-8')
+          assert s.count(old) == 1, f'count={s.count(old)}'
+          p.write_text(s.replace(old, new, 1), encoding='utf-8')
+          print('blank line added')
+          PY
+          python3 -m py_compile bot.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bot.py
+          git rm -r -q .github/workflows/fix-rank-blankline.yml
+          git commit -m "style(start): /rank 与 AI 段之间补空行"
+          git push origin HEAD:feat/weekly-rank
