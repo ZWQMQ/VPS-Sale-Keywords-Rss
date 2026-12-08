@@ -1,0 +1,39 @@
+--- a/README.md
++++ b/README.md
+@@ -37,14 +37,34 @@
+ - **维护任务节流**：`seen_posts` / `notifications` 清理按 `MAINTENANCE_INTERVAL_SECONDS` 执行，成功后才会记账
+ - 每源独立基线，新增源不会补推历史帖
+ 
+-## 快速开始
++## 部署（推荐：最新 Release）
++
++生产环境请用 **Releases 里的最新版本**，版本号固定、随时可回滚，不会跟着开发分支漂移。
+ 
+ ```bash
+-cp .env.example .env   # 填入 Bot Token、AI Key、Telegram ID
++# 方式一：下载 release 源码包（把 v1.0.0 换成最新版本号）
++curl -L -o rsshub.tar.gz \
++  https://github.com/ZWQMQ/VPS-Sale-Keywords-Rss/archive/refs/tags/v1.0.0.tar.gz
++tar -xzf rsshub.tar.gz && cd VPS-Sale-Keywords-Rss-1.0.0
++
++# 方式二：按 tag 克隆
++git clone --branch v1.0.0 --depth 1 \
++  https://github.com/ZWQMQ/VPS-Sale-Keywords-Rss.git
++
++cp .env.example .env   # 填入 TELEGRAM_BOT_TOKEN、ALLOWED_USER_ID、AI Key
+ docker compose up -d --build
+ docker logs -f rsshub
+ ```
+ 
++分支约定：`main` 只保留已发布版本，`dev` 是开发分支，功能验证通过后合并到 `main` 再打 tag 发版。
++升级时换 tag 重新解包即可，`.env` 与 `data/` 不要覆盖。
++
++> 只有想尝鲜未发布功能时才用 `dev` 分支：
++>
++> ```bash
++> git clone --branch dev https://github.com/ZWQMQ/VPS-Sale-Keywords-Rss.git
++> ```
++
+ ## 关键配置
+ 
+ | 变量 | 默认 | 说明 |
