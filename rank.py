@@ -223,7 +223,7 @@ async def cmd_rank(update, context) -> None:
         return
     if action in ("off", "关", "关闭"):
         set_enabled(False)
-        await bot._reply(update, "⸸ 溢价榜已关闭", parse_mode=ParseMode.HTML)
+        await bot._reply(update, "⏸ 溢价榜已关闭", parse_mode=ParseMode.HTML)
         return
     if action in ("now", "预览", "preview"):
         await bot._reply(

@@ -397,6 +397,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/range &lt;起&gt; [止] [源] — 范围查历史\n"
         "/sources — 订阅源详情\n"
         "/testhook — 测试 webhook\n\n"
+        "/rank — 溢价榜（on/off/now）\n"
         "<b>AI</b>\n"
         "/ai — AI 配置\n"
         "/aitest — 测试连通性\n"
