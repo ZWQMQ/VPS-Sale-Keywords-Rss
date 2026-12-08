@@ -30,7 +30,16 @@
 ## 快速开始
 
 ```bash
-cp .env.example .env   # 填入 Bot Token、AI Key、Telegram ID
+# 方式一：下载 release 源码包（把 v1.0.0 换成最新版本号）
+curl -L -o rsshub.tar.gz \
+  https://github.com/ZWQMQ/VPS-Sale-Keywords-Rss/archive/refs/tags/v1.0.0.tar.gz
+tar -xzf rsshub.tar.gz && cd VPS-Sale-Keywords-Rss-1.0.0
+
+# 方式二：按 tag 克隆
+git clone --branch v1.0.0 --depth 1 \
+  https://github.com/ZWQMQ/VPS-Sale-Keywords-Rss.git
+
+cp .env.example .env   # 填入 TELEGRAM_BOT_TOKEN、ALLOWED_USER_ID、AI Key
 docker compose up -d --build
 docker logs -f rsshub
 ```
