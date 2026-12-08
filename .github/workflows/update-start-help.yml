@@ -1,0 +1,54 @@
+name: update-start-help
+
+on:
+  push:
+    paths:
+      - '.github/workflows/update-start-help.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/weekly-rank
+      - name: patch help text and typo
+        env:
+          ANCHOR_B64: "ICAgICAgICAiPGI+QUk8L2I+"
+          INSERT_B64: "ICAgICAgICAiL3Jhbmsg4oCUIOa6ouS7t+amnO+8iG9uL29mZi9ub3fvvIlcbiIK"
+          TYPO_B64: "4ri4"
+          FIX_B64: "4o+4"
+        run: |
+          set -e
+          python3 - <<'PY'
+          import base64, os, pathlib
+          anchor = base64.b64decode(os.environ['ANCHOR_B64']).decode()
+          insert = base64.b64decode(os.environ['INSERT_B64']).decode()
+          typo = base64.b64decode(os.environ['TYPO_B64']).decode()
+          fix = base64.b64decode(os.environ['FIX_B64']).decode()
+
+          p = pathlib.Path('bot.py')
+          s = p.read_text(encoding='utf-8')
+          assert s.count(anchor) == 1, f'anchor count={s.count(anchor)}'
+          assert '/rank' not in s.split(anchor)[1][:200], 'rank already present'
+          s = s.replace(anchor, insert + anchor, 1)
+          p.write_text(s, encoding='utf-8')
+
+          q = pathlib.Path('rank.py')
+          t = q.read_text(encoding='utf-8')
+          assert typo in t, 'typo not found'
+          q.write_text(t.replace(typo, fix), encoding='utf-8')
+          print('patched bot.py and rank.py')
+          PY
+          grep -q '/rank — 溢价榜' bot.py
+          ! grep -q '⸸' rank.py
+          python3 -m py_compile bot.py rank.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bot.py rank.py
+          git rm -r -q .github/workflows/update-start-help.yml
+          git commit -m "docs(start): /start 增加 /rank 说明；修正暂停符号"
+          git push origin HEAD:feat/weekly-rank
