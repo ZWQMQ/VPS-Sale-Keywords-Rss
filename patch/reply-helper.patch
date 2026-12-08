@@ -1,0 +1,34 @@
+--- a/bot.py
++++ b/bot.py
+@@ -54,6 +54,32 @@
+     return time.time() < _flood_until
+ 
+ 
++async def _reply(update, text: str, max_retries: int = 3, **kwargs):
++    """回复命令。网络抖动/限流时重试，避免命令已生效却只回一句“执行失败”。"""
++    msg = getattr(update, "message", None) or getattr(update, "effective_message", None)
++    if msg is None:
++        return None
++    attempt = 0
++    while attempt < max_retries:
++        try:
++            return await msg.reply_text(text, **kwargs)
++        except RetryAfter as exc:
++            wait = _retry_after_seconds(exc)
++            if wait > 15:
++                _mark_flood(wait)
++                logger.warning("Telegram 限流 %ss，命令回执放弃发送", wait)
++                return None
++            await asyncio.sleep(wait)
++            continue
++        except Exception as exc:
++            attempt += 1
++            if attempt >= max_retries:
++                logger.error("命令回执发送失败（已重试 %d 次）: %s", max_retries, exc)
++                return None
++            await asyncio.sleep(2 ** attempt)
++    return None
++
++
+ def _esc(text: str) -> str:
+     return html.escape(str(text))

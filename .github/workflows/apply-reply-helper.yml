@@ -1,0 +1,35 @@
+name: apply-reply-helper
+
+on:
+  push:
+    paths:
+      - '.github/workflows/apply-reply-helper.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+      - name: apply helper and replace reply calls
+        run: |
+          set -e
+          git apply -v patch/reply-helper.patch
+          before=$(grep -c 'await update.message.reply_text(' bot.py || true)
+          echo "before=$before"
+          sed -i 's/await update\.message\.reply_text(/await _reply(update, /g' bot.py
+          after=$(grep -c 'update.message.reply_text' bot.py || true)
+          echo "after=$after"
+          test "$after" = "0"
+          test "$before" -ge 40
+          python3 -m py_compile bot.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bot.py
+          git rm -r -q patch .github/workflows/apply-reply-helper.yml
+          git commit -m "fix(bot): 命令回执增加重试，网络抖动不再误报执行失败"
+          git push origin HEAD:dev
