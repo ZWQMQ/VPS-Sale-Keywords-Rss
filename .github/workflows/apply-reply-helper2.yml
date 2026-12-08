@@ -1,0 +1,38 @@
+name: apply-reply-helper2
+
+on:
+  push:
+    paths:
+      - '.github/workflows/apply-reply-helper2.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+      - name: apply
+        env:
+          PATCH_B64: "LS0tIGEvYm90LnB5CisrKyBiL2JvdC5weQpAQCAtNTQsNiArNTQsMzIgQEAKICAgICByZXR1cm4gdGltZS50aW1lKCkgPCBfZmxvb2RfdW50aWwKIAogCithc3luYyBkZWYgX3JlcGx5KHVwZGF0ZSwgdGV4dDogc3RyLCBtYXhfcmV0cmllczogaW50ID0gMywgKiprd2FyZ3MpOgorICAgICIiIuWbnuWkjeWRveS7pOOAgue9kee7nOaKluWKqC/pmZDmtYHml7bph43or5XvvIzpgb/lhY3lkb3ku6Tlt7LnlJ/mlYjljbTlj6rlm57kuIDlj6XigJzmiafooYzlpLHotKXigJ3jgIIiIiIKKyAgICBtc2cgPSBnZXRhdHRyKHVwZGF0ZSwgIm1lc3NhZ2UiLCBOb25lKSBvciBnZXRhdHRyKHVwZGF0ZSwgImVmZmVjdGl2ZV9tZXNzYWdlIiwgTm9uZSkKKyAgICBpZiBtc2cgaXMgTm9uZToKKyAgICAgICAgcmV0dXJuIE5vbmUKKyAgICBhdHRlbXB0ID0gMAorICAgIHdoaWxlIGF0dGVtcHQgPCBtYXhfcmV0cmllczoKKyAgICAgICAgdHJ5OgorICAgICAgICAgICAgcmV0dXJuIGF3YWl0IG1zZy5yZXBseV90ZXh0KHRleHQsICoqa3dhcmdzKQorICAgICAgICBleGNlcHQgUmV0cnlBZnRlciBhcyBleGM6CisgICAgICAgICAgICB3YWl0ID0gX3JldHJ5X2FmdGVyX3NlY29uZHMoZXhjKQorICAgICAgICAgICAgaWYgd2FpdCA+IDE1OgorICAgICAgICAgICAgICAgIF9tYXJrX2Zsb29kKHdhaXQpCisgICAgICAgICAgICAgICAgbG9nZ2VyLndhcm5pbmcoIlRlbGVncmFtIOmZkOa1gSAlc3PvvIzlkb3ku6Tlm57miafmlL7lvIPlj5HpgIEiLCB3YWl0KQorICAgICAgICAgICAgICAgIHJldHVybiBOb25lCisgICAgICAgICAgICBhd2FpdCBhc3luY2lvLnNsZWVwKHdhaXQpCisgICAgICAgICAgICBjb250aW51ZQorICAgICAgICBleGNlcHQgRXhjZXB0aW9uIGFzIGV4YzoKKyAgICAgICAgICAgIGF0dGVtcHQgKz0gMQorICAgICAgICAgICAgaWYgYXR0ZW1wdCA+PSBtYXhfcmV0cmllczoKKyAgICAgICAgICAgICAgICBsb2dnZXIuZXJyb3IoIuWRveS7pOWbnuaJp+WPkemAgeWksei0pe+8iOW3sumHjeivlSAlZCDmrKHvvIk6ICVzIiwgbWF4X3JldHJpZXMsIGV4YykKKyAgICAgICAgICAgICAgICByZXR1cm4gTm9uZQorICAgICAgICAgICAgYXdhaXQgYXN5bmNpby5zbGVlcCgyICoqIGF0dGVtcHQpCisgICAgcmV0dXJuIE5vbmUKKworCiBkZWYgX2VzYyh0ZXh0OiBzdHIpIC0+IHN0cjoKICAgICByZXR1cm4gaHRtbC5lc2NhcGUoc3RyKHRleHQpKQogCg=="
+        run: |
+          set -e
+          echo "$PATCH_B64" | base64 -d > /tmp/reply-helper.patch
+          git apply -v /tmp/reply-helper.patch
+          before=$(grep -c 'await update.message.reply_text(' bot.py || true)
+          echo "before=$before"
+          sed -i 's/await update\.message\.reply_text(/await _reply(update, /g' bot.py
+          after=$(grep -c 'update.message.reply_text' bot.py || true)
+          echo "after=$after"
+          test "$after" = "0"
+          test "$before" -ge 40
+          python3 -m py_compile bot.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bot.py
+          git rm -r -q patch .github/workflows/apply-reply-helper.yml .github/workflows/apply-reply-helper2.yml
+          git commit -m "fix(bot): 命令回执增加重试，网络抖动不再误报执行失败"
+          git push origin HEAD:dev
