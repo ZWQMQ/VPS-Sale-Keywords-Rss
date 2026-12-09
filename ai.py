@@ -391,6 +391,27 @@ async def _switch(name: str, reason: str) -> None:
         logger.exception("AI 切换记录写入失败（切换已生效）")
 
 
+_PRICE_RE = re.compile(r"(?:售价|出售价|价格)[:：]\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*元")
+_REMAIN_RE = re.compile(r"剩余价值[:：]\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*元")
+_PREMIUM_LABEL_RE = re.compile(r"(溢价|折价)[:：]\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*元")
+
+
+def _fix_premium_label(content: str) -> str:
+    """用售价和剩余价值重算溢价/折价，修正模型把方向写反的问题。"""
+    head, sep, tail = content.partition("【行情】")
+    price = _PRICE_RE.search(head)
+    remain = _REMAIN_RE.search(head)
+    label = _PREMIUM_LABEL_RE.search(head)
+    if not (price and remain and label):
+        return content
+    diff = round(float(price.group(1)) - float(remain.group(1)), 2)
+    name = "溢价" if diff >= 0 else "折价"
+    value = abs(diff)
+    amount = str(int(value)) if value == int(value) else f"{value:.2f}".rstrip("0").rstrip(".")
+    fixed = f"{name}：{amount}元"
+    return head[: label.start()] + fixed + head[label.end():] + sep + tail
+
+
 async def analyze(post: dict, history: str = "") -> Optional[str]:
     if not is_enabled():
         raise AIAnalysisError("AI 未启用，或 API 地址/密钥未配置")
@@ -504,6 +525,7 @@ async def _analyze_provider(post: dict, history: str, provider: str) -> Optional
             content = _strip_fx_note(content)
             content = _mark_inferred_expiry(content, post)
             content = _strip_boilerplate(content)
+            content = _fix_premium_label(content)
             content = _layout_market(content)
             content = _strip_tail_punct(content)
             if not content:
