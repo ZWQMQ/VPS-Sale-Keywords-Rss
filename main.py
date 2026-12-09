@@ -76,6 +76,10 @@ def main() -> None:
         first=5,
         name="rss_poll",
     )
+    # 通知队列快速排空；仅使用备用时每 5 分钟检查主模型。
+    app.job_queue.run_repeating(bot.ai_switch_notifications, interval=5, first=5, name="ai_switch_notifications")
+    app.job_queue.run_repeating(bot.ai_recovery_check, interval=config.AI_HEALTH_INTERVAL, first=config.AI_HEALTH_INTERVAL, name="ai_recovery_check")
+
     # 溢价榜：每 60 秒看一眼是否到点，到点才发
     app.job_queue.run_repeating(rank.tick, interval=60, first=20, name="rank_tick")
 

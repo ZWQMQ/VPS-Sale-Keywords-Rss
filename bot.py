@@ -311,6 +311,26 @@ async def _deliver_notification(context, post: dict, matched_keywords: list[str]
     return ok or hook_ok
 
 
+async def ai_switch_notifications(context) -> None:
+    """把每次状态切换推送到 Telegram 与所有配置的 webhook。"""
+    while True:
+        event = ai.pop_switch_event()
+        if event is None:
+            break
+        previous, current, reason = event
+        labels = {"primary": "主模型", "backup": "备用模型"}
+        text = f"🔄 AI 切换：{labels[previous]} → {labels[current]}\n原因：{reason}"
+        telegram_ok = await _send_with_retry(context.bot, config.ALLOWED_USER_ID, text)
+        hook_ok = await _forward_to_webhooks(text)
+        if not (telegram_ok or hook_ok):
+            logger.error("AI 切换通知发送失败: %s", text)
+
+
+async def ai_recovery_check(context) -> None:
+    await ai.check_primary_recovery()
+    await ai_switch_notifications(context)
+
+
 async def _deliver_ai_notification(context, post: dict, ai_text: str) -> bool:
     msg = _build_ai_notification(post, ai_text)
     ok = await _send_with_retry(
@@ -757,7 +777,10 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"超时：{config.AI_TIMEOUT}s\n"
         f"最大输出：{config.AI_MAX_TOKENS} tokens\n"
         f"失败时仍推送：{'是' if config.AI_FALLBACK_NOTIFY else '否'}\n"
-        f"推送方式：{'合并' if config.AI_COMBINE_PUSH else '分开（先原帖，后 AI）'}",
+        f"推送方式：{'合并' if config.AI_COMBINE_PUSH else '分开（先原帖，后 AI）'}\n"
+        f"当前使用：{'备用模型' if ai.active_provider() == 'backup' else '主模型'}\n"
+        f"备用模型：{_esc(config.AI_BACKUP_MODEL) if ai.backup_configured() else '未配置'}\n"
+        f"主模型恢复检查：{config.AI_HEALTH_INTERVAL} 秒（使用备用时）",
         parse_mode=ParseMode.HTML,
     )
 

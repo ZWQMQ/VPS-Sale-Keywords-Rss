@@ -73,6 +73,11 @@ docker logs -f rsshub
 | `TELEGRAM_BOT_TOKEN` | - | 必填，BotFather 获取 |
 | `ALLOWED_USER_ID` | - | 必填，你的 Telegram 数字 ID，只有它能用命令 |
 | `AI_BASE_URL` | - | OpenAI 兼容接口地址 |
+| `AI_BACKUP_BASE_URL` | - | 备用 OpenAI 兼容接口地址 |
+| `AI_BACKUP_API_KEY` | - | 备用接口密钥 |
+| `AI_BACKUP_MODEL` | - | 备用模型名称，三项齐全才启用主备 |
+| `AI_BACKUP_WEB_SEARCH` | false | 备用模型是否启用联网工具 |
+| `AI_HEALTH_INTERVAL` | 300 | 使用备用时检查主模型的秒数，最小 60 秒 |
 | `AI_API_KEY` | - | 接口密钥 |
 | `POLL_INTERVAL` | 15 | 轮询间隔（秒） |
 | `DATABASE_PATH` | `data/rsshub.db` | 配置库：关键词、黑名单、运行设置 |
@@ -240,3 +245,7 @@ rank.py     溢价榜：解析溢价、排序、定时汇报
 migrate_split_db.py  单库 → 配置库 + 帖子库迁移
 webhook.py  企业微信/通用 webhook 转发
 ```
+
+### AI 主备切换
+
+主模型继续使用现有 `AI_BASE_URL`、`AI_API_KEY`、`AI_MODEL`。配置备用地址、密钥和模型后，主模型分析失败时立即用备用模型重试；备用成功才切换并通知。使用备用期间默认每 5 分钟用真实分析请求检查主模型，成功后切回并通知。检查会产生正常 API 消耗；探测验证格式和工具配置，但不能保证对所有帖子都成功。备用失败时输出主备错误，保留原帖。两家接口均需兼容 OpenAI 的 `/chat/completions`；`AI_BACKUP_WEB_SEARCH` 应按备用厂商支持情况配置。切换状态和待发通知保存在进程内，重启后重新从主模型开始；通知发送失败会写日志。未配置备用时行为与原来一致。不要将真实密钥提交到仓库。

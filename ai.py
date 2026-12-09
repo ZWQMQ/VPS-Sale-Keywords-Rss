@@ -358,14 +358,88 @@ def _http_failure(status: int) -> str:
     return f"HTTP {status}：{hints.get(status, '上游接口返回错误')}"
 
 
+_active_provider = "primary"
+_switch_lock = asyncio.Lock()
+_switch_events = asyncio.Queue()
+
+
+def backup_configured() -> bool:
+    return bool(config.AI_BACKUP_BASE_URL and config.AI_BACKUP_API_KEY and config.AI_BACKUP_MODEL)
+
+
+def active_provider() -> str:
+    return _active_provider
+
+
+def _provider(name: str) -> tuple[str, str, str, bool]:
+    if name == "backup":
+        return (config.AI_BACKUP_BASE_URL, config.AI_BACKUP_API_KEY, config.AI_BACKUP_MODEL, config.AI_BACKUP_WEB_SEARCH)
+    return (config.AI_BASE_URL, config.AI_API_KEY, config.AI_MODEL, config.AI_WEB_SEARCH)
+
+
+def _switch(name: str, reason: str) -> None:
+    global _active_provider
+    if name != _active_provider:
+        previous = _active_provider
+        _active_provider = name
+        _switch_events.put_nowait((previous, name, reason))
+        logger.warning("AI 切换 %s -> %s: %s", previous, name, reason)
+
+
+def pop_switch_event():
+    try:
+        return _switch_events.get_nowait()
+    except asyncio.QueueEmpty:
+        return None
+
+
 async def analyze(post: dict, history: str = "") -> Optional[str]:
+    if not is_enabled():
+        raise AIAnalysisError("AI 未启用，或 API 地址/密钥未配置")
+    selected = _active_provider
+    try:
+        return await _analyze_provider(post, history, selected)
+    except AIAnalysisError as primary_error:
+        if selected != "primary" or not backup_configured():
+            raise
+        async with _switch_lock:
+            if _active_provider == "primary":
+                try:
+                    result = await _analyze_provider(post, history, "backup")
+                except AIAnalysisError as backup_error:
+                    raise AIAnalysisError(f"主模型失败：{primary_error}；备用模型失败：{backup_error}") from None
+                _switch("backup", str(primary_error))
+                return result
+        # 并发请求中其他任务已经切换。
+        return await _analyze_provider(post, history, "backup")
+
+
+async def check_primary_recovery() -> bool:
+    if _active_provider != "backup" or not is_enabled():
+        return False
+    # 使用真实分析路径（含联网工具、解析和格式校验），避免短探针成功但实际分析失败。
+    probe = {"title": "测试：虚拟主机 1核1G 月付 5 美元", "summary": "主备模型恢复探测", "category": "", "source_name": ""}
+    async with _switch_lock:
+        if _active_provider != "backup":
+            return False
+        try:
+            await _analyze_provider(probe, "", "primary")
+        except AIAnalysisError as exc:
+            logger.info("主模型恢复检查失败: %s", exc)
+            return False
+        _switch("primary", "主模型分析检查通过")
+        return True
+
+
+async def _analyze_provider(post: dict, history: str, provider: str) -> Optional[str]:
     """返回分析文本；失败抛出不含敏感信息的 AIAnalysisError。"""
     if not is_enabled():
         raise AIAnalysisError("AI 未启用，或 API 地址/密钥未配置")
 
     fx = await _fx_note()
+    base_url, api_key, model, web_search = _provider(provider)
     payload = {
-        "model": config.AI_MODEL,
+        "model": model,
         "messages": [
             {"role": "system", "content": config.AI_SYSTEM_PROMPT},
             {"role": "user", "content": _build_user_prompt(post, fx, _today(), history)},
@@ -375,11 +449,11 @@ async def analyze(post: dict, history: str = "") -> Optional[str]:
         "stream": False,
     }
     # 服务端内置联网搜索：由 provider 执行，不需要本地搜索服务
-    if config.AI_WEB_SEARCH:
+    if web_search:
         payload["tools"] = [{"type": "web_search"}]
-    url = f"{config.AI_BASE_URL}/chat/completions"
+    url = f"{base_url}/chat/completions"
     headers = {
-        "Authorization": f"Bearer {config.AI_API_KEY}",
+        "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
 
