@@ -1054,13 +1054,11 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
             if kw["source"] and kw["source"] != post["source"]:
                 continue
             allowed = source_categories.get(post["source"])
-            if allowed is not None:
-                post_cat = monitor.canonical_category(post["category"])
-                if post_cat is None:
-                    if not source_section_feed.get(post["source"], False):
-                        continue
-                elif post_cat not in allowed:
-                    continue
+            if not monitor.section_allows(
+                post.get("category"), allowed, post.get("title") or "",
+                source_section_feed.get(post["source"], False),
+            ):
+                continue
             if kw["category"]:
                 kw_cat = monitor.canonical_category(kw["category"])
                 post_cat = monitor.canonical_category(post["category"])

@@ -281,6 +281,26 @@ def matches(title: str, keyword: str, match_mode: str = "substring") -> bool:
     return kw in hay
 
 
+_TRADE_INTENT_RE = re.compile(r"出|售|转|溢价|push|到期|剩余价值|折价|售价|清仓|甩卖", re.I)
+
+
+def has_trade_intent(title: str) -> bool:
+    """标题是否带明显的出售/转让特征。"""
+    return _TRADE_INTENT_RE.search(title or "") is not None
+
+
+def section_allows(post_category, allowed, title: str, section_feed: bool) -> bool:
+    """源锁定版块时，允许非目标版块中带出售特征的帖子参与匹配。"""
+    if allowed is None:
+        return True
+    cat = canonical_category(post_category or "")
+    if cat is None:
+        return bool(section_feed)
+    if cat in allowed:
+        return True
+    return has_trade_intent(title)
+
+
 def is_blacklisted(post: dict, blacklist: list[dict]) -> Optional[str]:
     """命中黑名单则返回命中的词，否则 None。
 
