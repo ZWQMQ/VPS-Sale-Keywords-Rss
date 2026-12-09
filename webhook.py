@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import json
 from typing import Any, Optional
 
 import aiohttp
@@ -90,11 +91,18 @@ async def _post_one(
         try:
             async with session.post(url, json=payload) as resp:
                 if 200 <= resp.status < 300:
-                    return True
-                body = (await resp.text())[:200]
-                logger.warning(
-                    "Webhook [%s] HTTP %s: %s", name, resp.status, body
-                )
+                    if webhook.get("type") != "wecom":
+                        return True
+                    try:
+                        result = json.loads(await resp.text())
+                        code = result.get("errcode") if isinstance(result, dict) else None
+                        if type(code) is int and code == 0:
+                            return True
+                        logger.warning("Webhook [%s] 返回业务错误 errcode=%s", name, code if type(code) is int else "无效")
+                    except (ValueError, TypeError):
+                        logger.warning("Webhook [%s] 返回无效 JSON", name)
+                else:
+                    logger.warning("Webhook [%s] HTTP %s", name, resp.status)
         except Exception as exc:  # network error, timeout, bad URL …
             logger.warning(
                 "Webhook [%s] 第 %d 次发送失败: %s", name, attempt + 1, exc

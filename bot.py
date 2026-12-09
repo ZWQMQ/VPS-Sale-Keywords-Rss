@@ -327,7 +327,7 @@ async def ai_switch_notifications(context) -> None:
     async with _ai_notice_lock:
         now = time.time()
         labels = {"primary": "主模型", "backup": "备用模型"}
-        for event in storage.pending_ai_switch_events(20):
+        for event in storage.due_ai_switch_events(now, 20):
             text = f"🔄 AI 切换：{labels[event['previous']]} → {labels[event['current']]}"
             text += chr(10) + f"原因：{event['reason']}"
             if not event["tg_done"] and now >= float(event["tg_next_at"] or 0):

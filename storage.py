@@ -638,6 +638,20 @@ def pending_ai_switch_events(limit: int = 20) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def due_ai_switch_events(now: float, limit: int = 20) -> list[dict]:
+    """只选有渠道到期的事件，避免退避中的前排事件饿死后排。"""
+    with _conn() as conn:
+        _ensure_ai_outbox(conn)
+        rows = conn.execute(
+            """SELECT * FROM ai_switch_outbox
+               WHERE (tg_done=0 AND tg_next_at<=?) OR (hook_done=0 AND hook_next_at<=?)
+               ORDER BY MIN(CASE WHEN tg_done=0 THEN tg_next_at ELSE 1e30 END,
+                            CASE WHEN hook_done=0 THEN hook_next_at ELSE 1e30 END), id
+               LIMIT ?""", (now, now, max(1, limit))
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def pending_ai_switch_event():
     events = pending_ai_switch_events(1)
     return events[0] if events else None
