@@ -396,10 +396,18 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     srcs = "、".join(f"{s['name']}({s['key']})" for s in config.SOURCES if s.get("enabled"))
     ai_line = "开启" if ai.is_enabled() else "关闭"
+    if not ai.is_enabled():
+        failover_line = "AI 未启用"
+    elif not ai.backup_configured():
+        failover_line = "未配置备用模型"
+    else:
+        current = "备用模型" if ai.active_provider() == "backup" else "主模型"
+        failover_line = f"已启用（当前：{current}；备用时每 {config.AI_HEALTH_INTERVAL} 秒检查主模型）"
     await _reply(update, 
         "🤖 <b>RSShub</b> — 多源 RSS 关键词监控 + AI 分析\n\n"
         f"<b>订阅源</b>：{_esc(srcs)}\n"
-        f"<b>AI 分析</b>：{_esc(ai_line)}\n\n"
+        f"<b>AI 分析</b>：{_esc(ai_line)}\n"
+        f"<b>AI 主备</b>：{_esc(failover_line)}\n\n"
         "<b>关键词</b>\n"
         "/add &lt;词&gt; [源]\n"
         "/remove &lt;词&gt; [源]\n"
@@ -419,8 +427,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/testhook — 测试 webhook\n\n"
         "/rank — 溢价榜（on/off/now）\n\n"
         "<b>AI</b>\n"
-        "/ai — AI 配置\n"
-        "/aitest — 测试连通性\n"
+        "/ai — AI 配置与主备状态\n"
+        "/aitest — 测试主模型连通性\n"
         "/analyze &lt;标题&gt; — 手工试分析",
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
