@@ -144,7 +144,7 @@ docker logs -f rsshub
 
 【AI】
 /ai                   查看 AI 配置与主备状态
-/aitest               测试主模型连通性（不验证备用）
+/aitest [primary|backup]  测试主模型或备用模型（默认主模型）
 /analyze <标题>       手工试分析一条
 ```
 
@@ -248,4 +248,4 @@ webhook.py  企业微信/通用 webhook 转发
 
 ### AI 主备切换
 
-主模型继续使用现有 `AI_BASE_URL`、`AI_API_KEY`、`AI_MODEL`。在服务器的 `.env` 中设置 `AI_BACKUP_BASE_URL`、`AI_BACKUP_API_KEY`、`AI_BACKUP_MODEL` 三项，再用 `docker compose up -d --force-recreate` 重建容器以加载配置。可通过 `/start` 查看主备是否启用、当前主备状态，通过 `/ai` 查看备用模型名及检查间隔；`/aitest` 只检查主模型。配置备用地址、密钥和模型后，主模型分析失败时立即用备用模型重试；备用成功才切换并通知。使用备用期间默认每 5 分钟用真实分析请求检查主模型，成功后切回并通知。检查会产生正常 API 消耗；探测验证格式和工具配置，但不能保证对所有帖子都成功。备用失败时输出主备错误，保留原帖。两家接口均需兼容 OpenAI 的 `/chat/completions`；`AI_BACKUP_WEB_SEARCH` 应按备用厂商支持情况配置。切换状态和待发通知保存在进程内，重启后重新从主模型开始；通知发送失败会写日志。未配置备用时行为与原来一致。不要将真实密钥提交到仓库。
+主模型继续使用现有 `AI_BASE_URL`、`AI_API_KEY`、`AI_MODEL`。在服务器的 `.env` 中设置 `AI_BACKUP_BASE_URL`、`AI_BACKUP_API_KEY`、`AI_BACKUP_MODEL` 三项，再用 `docker compose up -d --force-recreate` 重建容器以加载配置。可通过 `/start` 查看主备是否启用、当前主备状态，通过 `/ai` 查看备用模型名及检查间隔；`/aitest` 默认检查主模型，`/aitest backup` 检查备用模型；测试使用真实分析请求并产生 API 消耗。配置备用地址、密钥和模型后，主模型分析失败时立即用备用模型重试；备用成功才切换并通知。使用备用期间默认每 5 分钟用真实分析请求检查主模型，成功后切回并通知。检查会产生正常 API 消耗；探测验证格式和工具配置，但不能保证对所有帖子都成功。备用失败时输出主备错误，保留原帖。两家接口均需兼容 OpenAI 的 `/chat/completions`；`AI_BACKUP_WEB_SEARCH` 应按备用厂商支持情况配置。切换状态保存在进程内，重启后重新从主模型开始；切换通知持久化到配置库，发送失败后重试，重试可能造成重复通知。未配置备用时行为与原来一致。不要将真实密钥提交到仓库。

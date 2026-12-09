@@ -11,6 +11,7 @@ from typing import Optional
 import aiohttp
 
 import config
+import storage
 
 logger = logging.getLogger(__name__)
 
@@ -381,8 +382,8 @@ def _switch(name: str, reason: str) -> None:
     global _active_provider
     if name != _active_provider:
         previous = _active_provider
+        storage.add_ai_switch_event(previous, name, reason)
         _active_provider = name
-        _switch_events.put_nowait((previous, name, reason))
         logger.warning("AI 切换 %s -> %s: %s", previous, name, reason)
 
 
@@ -400,7 +401,15 @@ async def analyze(post: dict, history: str = "") -> Optional[str]:
     try:
         return await _analyze_provider(post, history, selected)
     except AIAnalysisError as primary_error:
-        if selected != "primary" or not backup_configured():
+        if selected == "backup":
+            async with _switch_lock:
+                try:
+                    result = await _analyze_provider(post, history, "primary")
+                except AIAnalysisError as fallback_error:
+                    raise AIAnalysisError(f"备用模型失败：{primary_error}；主模型失败：{fallback_error}") from None
+                _switch("primary", "备用模型失败，主模型分析成功")
+                return result
+        if not backup_configured():
             raise
         async with _switch_lock:
             if _active_provider == "primary":
@@ -531,31 +540,21 @@ async def _analyze_provider(post: dict, history: str, provider: str) -> Optional
         raise AIAnalysisError("分析过程发生内部错误，请查看服务日志") from None
 
 
-async def test_connection() -> tuple[bool, str]:
-    """供 /aitest 使用：发一个极短的请求验证配置。"""
-    if not config.AI_API_KEY:
-        return False, "AI_API_KEY 未配置"
-    payload = {
-        "model": config.AI_MODEL,
-        "messages": [{"role": "user", "content": "回复 OK 两个字母即可"}],
-        "max_tokens": 10,
-        "stream": False,
-    }
-    url = f"{config.AI_BASE_URL}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {config.AI_API_KEY}",
-        "Content-Type": "application/json",
-    }
+async def test_connection(provider: str = "primary") -> tuple[bool, str]:
+    """使用真实分析路径检查所选模型，失败信息不包含原始响应或密钥。"""
+    if provider not in ("primary", "backup"):
+        return False, "未知模型"
+    if not is_enabled():
+        return False, "AI 未启用或主模型配置不完整"
+    if provider == "backup" and not backup_configured():
+        return False, "备用模型未配置完整"
+    label = "主模型" if provider == "primary" else "备用模型"
+    probe = {"title": "测试：虚拟主机 1核1G 月付 5 美元", "summary": "连通性探测", "category": "", "source_name": ""}
     try:
-        timeout = aiohttp.ClientTimeout(total=30)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, json=payload, headers=headers) as resp:
-                body = await resp.text()
-                if resp.status != 200:
-                    return False, f"HTTP {resp.status}: {body[:200]}"
-                import json
-                data = json.loads(body)
-                text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
-                return True, f"模型 {config.AI_MODEL} 正常响应: {text.strip()[:60]}"
-    except Exception as exc:
-        return False, f"请求异常: {exc}"
+        await _analyze_provider(probe, "", provider)
+        return True, f"{label}分析测试成功"
+    except AIAnalysisError as exc:
+        return False, f"{label}分析测试失败：{exc}"
+    except Exception:
+        logger.exception("AI 测试内部异常")
+        return False, f"{label}测试发生内部错误，请查看服务日志"

@@ -588,3 +588,24 @@ def set_setting(key: str, value: str) -> None:
             (key, value),
         )
         conn.commit()
+
+
+def add_ai_switch_event(previous: str, current: str, reason: str) -> None:
+    with _conn() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS ai_switch_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, previous TEXT NOT NULL, current TEXT NOT NULL, reason TEXT NOT NULL, tg_done INTEGER NOT NULL DEFAULT 0, hook_done INTEGER NOT NULL DEFAULT 0)")
+        conn.execute("INSERT INTO ai_switch_outbox(previous,current,reason) VALUES(?,?,?)", (previous, current, reason))
+
+
+def pending_ai_switch_event():
+    with _conn() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS ai_switch_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, previous TEXT NOT NULL, current TEXT NOT NULL, reason TEXT NOT NULL, tg_done INTEGER NOT NULL DEFAULT 0, hook_done INTEGER NOT NULL DEFAULT 0)")
+        row = conn.execute("SELECT * FROM ai_switch_outbox ORDER BY id LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+
+def mark_ai_switch_delivery(event_id: int, channel: str) -> None:
+    if channel not in ("tg_done", "hook_done"):
+        raise ValueError("invalid delivery channel")
+    with _conn() as conn:
+        conn.execute(f"UPDATE ai_switch_outbox SET {channel}=1 WHERE id=?", (event_id,))
+        conn.execute("DELETE FROM ai_switch_outbox WHERE id=? AND tg_done=1 AND hook_done=1", (event_id,))

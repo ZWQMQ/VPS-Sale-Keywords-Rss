@@ -311,19 +311,30 @@ async def _deliver_notification(context, post: dict, matched_keywords: list[str]
     return ok or hook_ok
 
 
+_ai_notice_lock = asyncio.Lock()
+
+
 async def ai_switch_notifications(context) -> None:
-    """把每次状态切换推送到 Telegram 与所有配置的 webhook。"""
-    while True:
-        event = ai.pop_switch_event()
-        if event is None:
-            break
-        previous, current, reason = event
-        labels = {"primary": "主模型", "backup": "备用模型"}
-        text = f"🔄 AI 切换：{labels[previous]} → {labels[current]}\n原因：{reason}"
-        telegram_ok = await _send_with_retry(context.bot, config.ALLOWED_USER_ID, text)
-        hook_ok = await _forward_to_webhooks(text)
-        if not (telegram_ok or hook_ok):
-            logger.error("AI 切换通知发送失败: %s", text)
+    """持久化队列：失败保留，每个渠道成功后分别标记。"""
+    async with _ai_notice_lock:
+        while True:
+            event = storage.pending_ai_switch_event()
+            if event is None:
+                break
+            labels = {"primary": "主模型", "backup": "备用模型"}
+            text = f"🔄 AI 切换：{labels[event['previous']]} → {labels[event['current']]}\n原因：{event['reason']}"
+            if not event['tg_done']:
+                if await _send_with_retry(context.bot, config.ALLOWED_USER_ID, text):
+                    storage.mark_ai_switch_delivery(event['id'], 'tg_done')
+                else:
+                    logger.error("AI 切换通知 Telegram 发送失败，稍后重试")
+            if not event['hook_done']:
+                if not webhook.is_configured() or await _forward_to_webhooks(text):
+                    storage.mark_ai_switch_delivery(event['id'], 'hook_done')
+                else:
+                    logger.error("AI 切换通知 webhook 发送失败，稍后重试")
+            if storage.pending_ai_switch_event() and storage.pending_ai_switch_event()['id'] == event['id']:
+                break
 
 
 async def ai_recovery_check(context) -> None:
@@ -428,7 +439,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/rank — 溢价榜（on/off/now）\n\n"
         "<b>AI</b>\n"
         "/ai — AI 配置与主备状态\n"
-        "/aitest — 测试主模型连通性\n"
+        "/aitest [primary|backup] — 测试模型分析\n"
         "/analyze &lt;标题&gt; — 手工试分析",
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
@@ -796,9 +807,15 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_aitest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         return
+    args = context.args or []
+    if args and (len(args) != 1 or args[0].lower() not in ("primary", "backup")):
+        await _reply(update, "用法：/aitest [primary|backup]")
+        return
+    provider = args[0].lower() if args else "primary"
     msg = await _reply(update, "⏳ 测试中…")
-    ok, detail = await ai.test_connection()
-    await msg.edit_text(("✅ " if ok else "❌ ") + detail)
+    ok, detail = await ai.test_connection(provider)
+    if msg:
+        await msg.edit_text(("✅ " if ok else "❌ ") + detail)
 
 
 async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
