@@ -28,6 +28,8 @@ _alerted_sources: dict[str, int] = {}
 _push_retry: dict[str, int] = {}
 _poll_busy: bool = False
 _flood_until: float = 0.0
+_SHORT_FLOOD_MAX_RETRIES = 3
+_SHORT_FLOOD_MAX_WAIT = 30
 
 
 def _retry_after_seconds(exc) -> int:
@@ -60,15 +62,20 @@ async def _reply(update, text: str, max_retries: int = 3, **kwargs):
     if msg is None:
         return None
     attempt = 0
+    flood_retries = 0
+    flood_wait = 0
     while attempt < max_retries:
         try:
             return await msg.reply_text(text, **kwargs)
         except RetryAfter as exc:
             wait = _retry_after_seconds(exc)
-            if wait > 15:
+            if (wait > 15 or flood_retries >= _SHORT_FLOOD_MAX_RETRIES
+                    or flood_wait + wait > _SHORT_FLOOD_MAX_WAIT):
                 _mark_flood(wait)
                 logger.warning("Telegram 限流 %ss，命令回执放弃发送", wait)
                 return None
+            flood_retries += 1
+            flood_wait += wait
             await asyncio.sleep(wait)
             continue
         except Exception as exc:
@@ -106,13 +113,18 @@ async def _forward_to_webhooks(text: str) -> bool:
 async def _send_with_retry(bot, chat_id: int, text: str, max_retries: int = 3, **kwargs) -> bool:
     """发送消息。Telegram 限流（RetryAfter）不算失败：短等继续，长等记录等待时间、本轮放弃。"""
     attempt = 0
+    flood_retries = 0
+    flood_wait = 0
     while attempt < max_retries:
         try:
             await bot.send_message(chat_id=chat_id, text=text, **kwargs)
             return True
         except RetryAfter as exc:
             wait = _retry_after_seconds(exc)
-            if wait <= 15:
+            if (wait <= 15 and flood_retries < _SHORT_FLOOD_MAX_RETRIES
+                    and flood_wait + wait <= _SHORT_FLOOD_MAX_WAIT):
+                flood_retries += 1
+                flood_wait += wait
                 logger.warning("Telegram 限流，等待 %ss 后重试", wait)
                 await asyncio.sleep(wait)
                 continue  # 不消耗重试次数
@@ -1123,42 +1135,34 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
             await asyncio.sleep(0.3)
 
     if overflow:
-        lines_out = []
-        lines_out.append("⚠️ 本轮命中 " + str(len(matched_posts)) + " 条，已推 " + str(len(to_send)) + " 条，其余 " + str(len(overflow)) + " 条汇总：")
-        for post_key, post, kws in overflow:
-            kw_str = " ".join(_esc(k) for k in kws)
-            lines_out.append("• " + kw_str + " — " + _esc(post["title"]) + " " + _esc(post["link"]))
-        # TG 单条上限 4096 字符，超长分块发送
+        header = ("⚠️ 本轮命中 " + str(len(matched_posts)) + " 条，已推 "
+                  + str(sent) + " 条，其余 " + str(len(overflow)) + " 条汇总：")
+        # 每段保留对应帖子，逐段记录结果，失败段不会覆盖成功段或被成功段掩盖。
         chunks = []
-        buf = ""
-        for ln_out in lines_out:
-            if buf and len(buf) + len(ln_out) + 1 > 3500:
-                chunks.append(buf)
-                buf = ln_out
-            else:
-                buf = (buf + chr(10) + ln_out) if buf else ln_out
+        buf = header
+        chunk_posts = []
+        for item in overflow:
+            post_key, post, kws = item
+            kw_str = " ".join(_esc(k) for k in kws)
+            line = "• " + kw_str + " — " + _esc(post["title"]) + " " + _esc(post["link"])
+            if buf and len(buf) + len(line) + 1 > 3500:
+                chunks.append((buf, chunk_posts))
+                buf = ""
+                chunk_posts = []
+            buf = (buf + chr(10) + line) if buf else line
+            chunk_posts.append(item)
         if buf:
-            chunks.append(buf)
-        all_ok = True
-        for chunk in chunks:
-            ok_c = await _send_with_retry(
+            chunks.append((buf, chunk_posts))
+        for chunk, items in chunks:
+            tg_ok = await _send_with_retry(
                 context.bot, config.ALLOWED_USER_ID, chunk,
                 parse_mode=ParseMode.HTML, disable_web_page_preview=True,
             )
-            all_ok = all_ok and ok_c
-            hook_c = await _forward_to_webhooks(html.unescape(chunk))
-            all_ok = all_ok or hook_c
-        status_ov = "sent" if all_ok else "failed"
-        if not all_ok:
-            logger.error("汇总推送失败，%d 条未送达" % len(overflow))
-        for post_key, post, kws in overflow:
-            if all_ok:
-                storage.mark_seen(post_key)
-            for kw in kws:
-                storage.log_notification(
-                    post_key, post["post_id"], post["source"],
-                    kw, post["title"], post["link"], post["category"], post["author"],
-                    status_ov, ai_used=False,
-                )
+            hook_ok = await _forward_to_webhooks(html.unescape(chunk))
+            delivered = tg_ok or hook_ok
+            if not delivered:
+                logger.error("汇总分段推送失败，%d 条未送达", len(items))
+            for post_key, post, kws in items:
+                _record_delivery(post_key, post, kws, delivered, False)
 
     logger.info("轮询完成 — 推送 %d，汇总 %d", sent, len(overflow))

@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import html
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -121,15 +122,15 @@ def build_report(top_n: int | None = None, days: int | None = None) -> str:
         if item["ratio"]:
             head += f" · 剩余价值 ¥{item['remain']} → <b>{item['ratio']:.1f}×</b>"
         lines.append(head)
-        lines.append(f"    {_shorten(item['title'])}")
+        lines.append(f"    {html.escape(_shorten(item['title']))}")
         if item["link"]:
-            lines.append(f"    {item['link']}")
+            lines.append(f"    {html.escape(item['link'])}")
         lines.append("")
     return "\n".join(lines).rstrip()
 
 
 def build_report_plain(top_n: int | None = None, days: int | None = None) -> str:
-    return re.sub(r"</?b>", "", build_report(top_n, days))
+    return html.unescape(re.sub(r"</?b>", "", build_report(top_n, days)))
 
 
 def _due(now: datetime) -> bool:
