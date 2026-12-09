@@ -349,10 +349,19 @@ def _build_user_prompt(post: dict, fx: str, today: str, history: str = "") -> st
     return prompt
 
 
+class AIAnalysisError(Exception):
+    """可安全展示给用户的 AI 失败原因。"""
+
+
+def _http_failure(status: int) -> str:
+    hints = {400: "请求参数或模型配置不被接受", 401: "API 密钥无效或认证失败", 403: "无访问权限", 404: "接口地址或模型不存在", 408: "上游请求超时", 429: "请求限流或额度不足", 500: "上游服务内部错误", 502: "上游网关错误", 503: "上游服务暂不可用", 504: "上游网关超时"}
+    return f"HTTP {status}：{hints.get(status, '上游接口返回错误')}"
+
+
 async def analyze(post: dict, history: str = "") -> Optional[str]:
-    """返回分析文本；失败返回 None（失败原因会记日志，不抛异常）。"""
+    """返回分析文本；失败抛出不含敏感信息的 AIAnalysisError。"""
     if not is_enabled():
-        return None
+        raise AIAnalysisError("AI 未启用，或 API 地址/密钥未配置")
 
     fx = await _fx_note()
     payload = {
@@ -386,33 +395,27 @@ async def analyze(post: dict, history: str = "") -> Optional[str]:
                         break
                     # 429 / 5xx 多为上游瞬时限流或波动，短暂退避后重试一次
                     if attempt == 1 and resp.status in (429, 500, 502, 503, 504):
-                        logger.warning("AI 分析 HTTP %s，3s 后重试: %s", resp.status, text[:160])
+                        logger.warning("AI 分析 HTTP %s，3s 后重试", resp.status)
                         await asyncio.sleep(3)
                         continue
-                    logger.error(
-                        "AI 分析失败 HTTP %s: %s", resp.status, text[:300]
-                    )
-                    return None
+                    raise AIAnalysisError(_http_failure(resp.status))
             if body is None:
                 logger.warning("AI 请求未拿到响应体，放弃: %s", str(post.get("title") or "")[:40])
-                return None
+                raise AIAnalysisError("上游未返回响应内容")
             import json
             data = json.loads(body)
             choices = data.get("choices") or []
             if not choices:
-                logger.error("AI 返回无 choices: %s", body[:300])
-                return None
+                raise AIAnalysisError("模型响应缺少 choices")
             content = (choices[0].get("message") or {}).get("content") or ""
             content = content.strip()
             # 模型偶尔仍写开场白：从第一个段标开始，丢弃前面的废话。
             # 防污染：部分模型会把工具调用语法当正文输出（如 <search><query>...）
             if "<search" in content.lower() or "<query>" in content.lower():
-                logger.warning("AI 输出包含工具调用语法，丢弃: %s", content[:80])
-                return None
+                raise AIAnalysisError("模型输出包含工具调用语法，无法作为分析结果")
             mark_start = content.find("【")
             if mark_start < 0:
-                logger.warning("AI 输出缺少段标，丢弃: %s", content[:80])
-                return None
+                raise AIAnalysisError("模型输出缺少所需段落标记")
             if mark_start > 0:
                 content = content[mark_start:]
             # 企微使用纯文本，Markdown 链接转为可见的原始 URL。
@@ -425,7 +428,7 @@ async def analyze(post: dict, history: str = "") -> Optional[str]:
             content = _strip_tail_punct(content)
             if not content:
                 logger.warning("AI 输出清洗后为空，丢弃: %s", str(post.get("title") or "")[:40])
-                return None
+                raise AIAnalysisError("模型输出清洗后为空")
             limit = config.AI_MAX_BYTES
             if limit > 0 and len(content.encode("utf-8")) > limit:
                 cut = content
@@ -441,9 +444,17 @@ async def analyze(post: dict, history: str = "") -> Optional[str]:
                 while content and len(content.encode("utf-8")) > limit:
                     content = content[:-1]
             return content
-    except Exception as exc:
-        logger.error("AI 分析异常: %s", exc)
-        return None
+    except AIAnalysisError:
+        raise
+    except asyncio.TimeoutError:
+        raise AIAnalysisError("请求超时，请检查上游服务及超时设置") from None
+    except aiohttp.ClientError:
+        raise AIAnalysisError("网络连接失败，请检查接口地址、网络或 TLS") from None
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        raise AIAnalysisError("模型响应格式无效") from None
+    except Exception:
+        logger.exception("AI 分析发生未预期异常")
+        raise AIAnalysisError("分析过程发生内部错误，请查看服务日志") from None
 
 
 async def test_connection() -> tuple[bool, str]:

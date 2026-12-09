@@ -781,11 +781,14 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     text = " ".join(context.args)
     msg = await _reply(update, "⏳ AI 分析中…")
-    result = await ai.analyze({"title": text, "summary": "", "category": "", "source_name": ""})
-    if result:
+    try:
+        result = await ai.analyze({"title": text, "summary": "", "category": "", "source_name": ""})
         await msg.edit_text(result[:4000])
-    else:
-        await msg.edit_text("❌ AI 分析失败，检查 /ai 与 /aitest")
+    except ai.AIAnalysisError as exc:
+        await msg.edit_text(f"❌ AI 分析失败：{exc}")
+    except Exception:
+        logger.exception("手工 AI 分析内部错误")
+        await msg.edit_text("❌ AI 分析失败：分析准备或内部处理失败，请查看服务日志")
 
 
 async def cmd_testhook(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1029,8 +1032,10 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
             try:
                 post, ai_text = await _analyze_post(post)
             except Exception as exc:
-                # 原帖已推送成功，这里失败只丢 AI，不影响去重和下一轮
-                logger.error("AI 分析失败（原帖已推送）: %s", exc)
+                # 原帖已推送；失败原因单独推送，不记录为分析成功。
+                reason = str(exc) if isinstance(exc, ai.AIAnalysisError) else "分析准备或内部处理失败，请查看服务日志"
+                logger.error("AI 分析失败（原帖已推送）: %s", reason)
+                await _deliver_ai_notification(context, post, f"❌ AI 分析失败：{reason}")
                 continue
             if not ai_text:
                 logger.warning("[AI] 未生成分析，仅保留原帖推送: %s", post["title"][:40])
@@ -1043,16 +1048,19 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
     else:
         for post_key, post, kws in to_send:
             ai_text = None
+            ai_succeeded = False
             if ai.is_enabled():
                 try:
                     post, ai_text = await _analyze_post(post)
+                    ai_succeeded = bool(ai_text)
                 except Exception as exc:
-                    # AI 异常时回退为只推原帖，避免整条通知丢失
-                    logger.error("AI 分析失败，仅推送原帖: %s", exc)
+                    reason = str(exc) if isinstance(exc, ai.AIAnalysisError) else "分析准备或内部处理失败，请查看服务日志"
+                    logger.error("AI 分析失败: %s", reason)
+                    ai_text = f"❌ AI 分析失败：{reason}"
             delivered = await _deliver_notification(context, post, kws, ai_text)
             if delivered:
                 sent += 1
-            _record_delivery(post_key, post, kws, delivered, bool(ai_text))
+            _record_delivery(post_key, post, kws, delivered, ai_succeeded)
             await asyncio.sleep(0.3)
 
     if overflow:
