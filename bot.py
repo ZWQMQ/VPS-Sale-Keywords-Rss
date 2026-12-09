@@ -314,27 +314,38 @@ async def _deliver_notification(context, post: dict, matched_keywords: list[str]
 _ai_notice_lock = asyncio.Lock()
 
 
+_ai_notice_lock = asyncio.Lock()
+_NOTICE_BACKOFF_MAX = 900
+
+
+def _notice_delay(attempts: int) -> int:
+    return min(5 * (2 ** min(max(attempts, 1) - 1, 7)), _NOTICE_BACKOFF_MAX)
+
+
 async def ai_switch_notifications(context) -> None:
-    """持久化队列：失败保留，每个渠道成功后分别标记。"""
+    """持久化队列：每个事件、每个渠道独立重试；单个渠道故障不阻塞其它事件。"""
     async with _ai_notice_lock:
-        while True:
-            event = storage.pending_ai_switch_event()
-            if event is None:
-                break
-            labels = {"primary": "主模型", "backup": "备用模型"}
-            text = f"🔄 AI 切换：{labels[event['previous']]} → {labels[event['current']]}\n原因：{event['reason']}"
-            if not event['tg_done']:
+        now = time.time()
+        labels = {"primary": "主模型", "backup": "备用模型"}
+        for event in storage.pending_ai_switch_events(20):
+            text = f"🔄 AI 切换：{labels[event['previous']]} → {labels[event['current']]}"
+            text += chr(10) + f"原因：{event['reason']}"
+            if not event["tg_done"] and now >= float(event["tg_next_at"] or 0):
                 if await _send_with_retry(context.bot, config.ALLOWED_USER_ID, text):
-                    storage.mark_ai_switch_delivery(event['id'], 'tg_done')
+                    storage.mark_ai_switch_delivery(event["id"], "tg")
                 else:
-                    logger.error("AI 切换通知 Telegram 发送失败，稍后重试")
-            if not event['hook_done']:
+                    attempts = int(event["tg_attempts"] or 0) + 1
+                    delay = _notice_delay(attempts)
+                    storage.record_ai_switch_failure(event["id"], "tg", attempts, now + delay)
+                    logger.error("AI 切换通知 Telegram 发送失败（第 %d 次），%d 秒后重试", attempts, delay)
+            if not event["hook_done"] and now >= float(event["hook_next_at"] or 0):
                 if not webhook.is_configured() or await _forward_to_webhooks(text):
-                    storage.mark_ai_switch_delivery(event['id'], 'hook_done')
+                    storage.mark_ai_switch_delivery(event["id"], "hook")
                 else:
-                    logger.error("AI 切换通知 webhook 发送失败，稍后重试")
-            if storage.pending_ai_switch_event() and storage.pending_ai_switch_event()['id'] == event['id']:
-                break
+                    attempts = int(event["hook_attempts"] or 0) + 1
+                    delay = _notice_delay(attempts)
+                    storage.record_ai_switch_failure(event["id"], "hook", attempts, now + delay)
+                    logger.error("AI 切换通知 webhook 发送失败（第 %d 次），%d 秒后重试", attempts, delay)
 
 
 async def ai_recovery_check(context) -> None:
@@ -1135,7 +1146,7 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
                 parse_mode=ParseMode.HTML, disable_web_page_preview=True,
             )
             all_ok = all_ok and ok_c
-            hook_c = await _forward_to_webhooks(chunk)
+            hook_c = await _forward_to_webhooks(html.unescape(chunk))
             all_ok = all_ok or hook_c
         status_ov = "sent" if all_ok else "failed"
         if not all_ok:

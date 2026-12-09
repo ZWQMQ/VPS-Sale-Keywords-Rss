@@ -361,7 +361,6 @@ def _http_failure(status: int) -> str:
 
 _active_provider = "primary"
 _switch_lock = asyncio.Lock()
-_switch_events = asyncio.Queue()
 
 
 def backup_configured() -> bool:
@@ -378,20 +377,18 @@ def _provider(name: str) -> tuple[str, str, str, bool]:
     return (config.AI_BASE_URL, config.AI_API_KEY, config.AI_MODEL, config.AI_WEB_SEARCH)
 
 
-def _switch(name: str, reason: str) -> None:
+async def _switch(name: str, reason: str) -> None:
+    """切换状态并持久化通知。记录写入失败不回滚已生效的切换。"""
     global _active_provider
-    if name != _active_provider:
-        previous = _active_provider
-        storage.add_ai_switch_event(previous, name, reason)
-        _active_provider = name
-        logger.warning("AI 切换 %s -> %s: %s", previous, name, reason)
-
-
-def pop_switch_event():
+    if name == _active_provider:
+        return
+    previous = _active_provider
+    _active_provider = name
+    logger.warning("AI 切换 %s -> %s: %s", previous, name, reason)
     try:
-        return _switch_events.get_nowait()
-    except asyncio.QueueEmpty:
-        return None
+        await asyncio.to_thread(storage.add_ai_switch_event, previous, name, reason)
+    except Exception:
+        logger.exception("AI 切换记录写入失败（切换已生效）")
 
 
 async def analyze(post: dict, history: str = "") -> Optional[str]:
@@ -400,27 +397,27 @@ async def analyze(post: dict, history: str = "") -> Optional[str]:
     selected = _active_provider
     try:
         return await _analyze_provider(post, history, selected)
-    except AIAnalysisError as primary_error:
+    except AIAnalysisError as selected_error:
         if selected == "backup":
+            # 备用失败直接试主模型；网络请求不持锁，避免恢复探测阻塞故障切换。
+            try:
+                result = await _analyze_provider(post, history, "primary")
+            except AIAnalysisError as primary_error:
+                raise AIAnalysisError(f"备用模型失败：{selected_error}；主模型失败：{primary_error}") from None
             async with _switch_lock:
-                try:
-                    result = await _analyze_provider(post, history, "primary")
-                except AIAnalysisError as fallback_error:
-                    raise AIAnalysisError(f"备用模型失败：{primary_error}；主模型失败：{fallback_error}") from None
-                _switch("primary", "备用模型失败，主模型分析成功")
-                return result
+                if _active_provider == "backup":
+                    await _switch("primary", "备用模型失败，主模型分析成功")
+            return result
         if not backup_configured():
             raise
+        try:
+            result = await _analyze_provider(post, history, "backup")
+        except AIAnalysisError as backup_error:
+            raise AIAnalysisError(f"主模型失败：{selected_error}；备用模型失败：{backup_error}") from None
         async with _switch_lock:
             if _active_provider == "primary":
-                try:
-                    result = await _analyze_provider(post, history, "backup")
-                except AIAnalysisError as backup_error:
-                    raise AIAnalysisError(f"主模型失败：{primary_error}；备用模型失败：{backup_error}") from None
-                _switch("backup", str(primary_error))
-                return result
-        # 并发请求中其他任务已经切换。
-        return await _analyze_provider(post, history, "backup")
+                await _switch("backup", str(selected_error))
+        return result
 
 
 async def check_primary_recovery() -> bool:
@@ -428,16 +425,16 @@ async def check_primary_recovery() -> bool:
         return False
     # 使用真实分析路径（含联网工具、解析和格式校验），避免短探针成功但实际分析失败。
     probe = {"title": "测试：虚拟主机 1核1G 月付 5 美元", "summary": "主备模型恢复探测", "category": "", "source_name": ""}
+    try:
+        await _analyze_provider(probe, "", "primary")
+    except AIAnalysisError as exc:
+        logger.info("主模型恢复检查失败: %s", exc)
+        return False
     async with _switch_lock:
         if _active_provider != "backup":
             return False
-        try:
-            await _analyze_provider(probe, "", "primary")
-        except AIAnalysisError as exc:
-            logger.info("主模型恢复检查失败: %s", exc)
-            return False
-        _switch("primary", "主模型分析检查通过")
-        return True
+        await _switch("primary", "主模型分析检查通过")
+    return True
 
 
 async def _analyze_provider(post: dict, history: str, provider: str) -> Optional[str]:

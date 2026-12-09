@@ -590,22 +590,76 @@ def set_setting(key: str, value: str) -> None:
         conn.commit()
 
 
+_AI_OUTBOX_COLUMNS = {
+    "tg_attempts": "INTEGER NOT NULL DEFAULT 0",
+    "hook_attempts": "INTEGER NOT NULL DEFAULT 0",
+    "tg_next_at": "REAL NOT NULL DEFAULT 0",
+    "hook_next_at": "REAL NOT NULL DEFAULT 0",
+}
+
+
+def _ensure_ai_outbox(conn) -> None:
+    """建表并补齐旧版本缺少的列，兼容已部署的配置库。"""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS ai_switch_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            previous TEXT NOT NULL,
+            current TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            tg_done INTEGER NOT NULL DEFAULT 0,
+            hook_done INTEGER NOT NULL DEFAULT 0,
+            tg_attempts INTEGER NOT NULL DEFAULT 0,
+            hook_attempts INTEGER NOT NULL DEFAULT 0,
+            tg_next_at REAL NOT NULL DEFAULT 0,
+            hook_next_at REAL NOT NULL DEFAULT 0
+        )"""
+    )
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(ai_switch_outbox)")}
+    for name, ddl in _AI_OUTBOX_COLUMNS.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE ai_switch_outbox ADD COLUMN {name} {ddl}")
+
+
 def add_ai_switch_event(previous: str, current: str, reason: str) -> None:
     with _conn() as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS ai_switch_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, previous TEXT NOT NULL, current TEXT NOT NULL, reason TEXT NOT NULL, tg_done INTEGER NOT NULL DEFAULT 0, hook_done INTEGER NOT NULL DEFAULT 0)")
-        conn.execute("INSERT INTO ai_switch_outbox(previous,current,reason) VALUES(?,?,?)", (previous, current, reason))
+        _ensure_ai_outbox(conn)
+        conn.execute(
+            "INSERT INTO ai_switch_outbox(previous,current,reason) VALUES(?,?,?)",
+            (previous, current, reason),
+        )
+
+
+def pending_ai_switch_events(limit: int = 20) -> list[dict]:
+    with _conn() as conn:
+        _ensure_ai_outbox(conn)
+        rows = conn.execute(
+            "SELECT * FROM ai_switch_outbox ORDER BY id LIMIT ?", (max(1, limit),)
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def pending_ai_switch_event():
-    with _conn() as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS ai_switch_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, previous TEXT NOT NULL, current TEXT NOT NULL, reason TEXT NOT NULL, tg_done INTEGER NOT NULL DEFAULT 0, hook_done INTEGER NOT NULL DEFAULT 0)")
-        row = conn.execute("SELECT * FROM ai_switch_outbox ORDER BY id LIMIT 1").fetchone()
-        return dict(row) if row else None
+    events = pending_ai_switch_events(1)
+    return events[0] if events else None
 
 
 def mark_ai_switch_delivery(event_id: int, channel: str) -> None:
-    if channel not in ("tg_done", "hook_done"):
+    """channel 为 tg / hook；两个渠道都完成后删除事件。"""
+    if channel not in ("tg", "hook"):
         raise ValueError("invalid delivery channel")
     with _conn() as conn:
-        conn.execute(f"UPDATE ai_switch_outbox SET {channel}=1 WHERE id=?", (event_id,))
+        _ensure_ai_outbox(conn)
+        conn.execute(f"UPDATE ai_switch_outbox SET {channel}_done=1 WHERE id=?", (event_id,))
         conn.execute("DELETE FROM ai_switch_outbox WHERE id=? AND tg_done=1 AND hook_done=1", (event_id,))
+
+
+def record_ai_switch_failure(event_id: int, channel: str, attempts: int, next_at: float) -> None:
+    """记录渠道失败次数与下次重试时间，不阻塞其它事件。"""
+    if channel not in ("tg", "hook"):
+        raise ValueError("invalid delivery channel")
+    with _conn() as conn:
+        _ensure_ai_outbox(conn)
+        conn.execute(
+            f"UPDATE ai_switch_outbox SET {channel}_attempts=?, {channel}_next_at=? WHERE id=?",
+            (attempts, next_at, event_id),
+        )
