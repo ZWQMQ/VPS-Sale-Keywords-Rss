@@ -5,7 +5,7 @@ import asyncio
 import logging
 import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 import aiohttp
@@ -391,9 +391,45 @@ async def _switch(name: str, reason: str) -> None:
         logger.exception("AI 切换记录写入失败（切换已生效）")
 
 
-_PRICE_RE = re.compile(r"(?:售价|出售价|价格)[:：]\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*元")
-_REMAIN_RE = re.compile(r"剩余价值[:：]\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*元")
-_PREMIUM_LABEL_RE = re.compile(r"(溢价|折价)[:：]\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*元")
+_PRICE_RE = re.compile(r"(?:售价|出售价|价格)[:：]\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*元?(?=\s*(?:[；;，,、]|$))")
+_REMAIN_RE = re.compile(r"剩余价值[:：]\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*元?(?=\s*(?:[；;，,、]|$))")
+_PREMIUM_LABEL_RE = re.compile(r"(溢价|折价)[:：]\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*元?(?=\s*(?:[；;，,、]|$))")
+_EXPIRY_RE = re.compile(r"(推算到期日|到期日)[:：]\s*(?:推算\s*)?(\d{4})-(\d{1,2})-(\d{1,2})")
+_RENEW_YEAR_RE = re.compile(r"[￥¥]\s*(\d+(?:\.\d+)?)\s*/\s*年")
+_REMAIN_VALUE_RE = re.compile(r"(剩余价值[:：]\s*[¥￥]?\s*)(\d+(?:\.\d+)?)(\s*元?)(?=\s*(?:[；;，,、]|$))")
+
+
+def _fix_expiry_rollover(content: str) -> str:
+    """推算到期日早于今天时，按年顺延到未来，并重算剩余价值。"""
+    head, sep, tail = content.partition("【行情】")
+    match = _EXPIRY_RE.search(head)
+    if not match:
+        return content
+    renew = _RENEW_YEAR_RE.search(head)
+    if not renew:
+        return content
+    today = datetime.now(timezone.utc).date()
+    try:
+        expiry = date(int(match.group(2)), int(match.group(3)), int(match.group(4)))
+    except ValueError:
+        return content
+    if expiry >= today:
+        return content
+    for _ in range(10):
+        try:
+            expiry = expiry.replace(year=expiry.year + 1)
+        except ValueError:
+            expiry = expiry.replace(year=expiry.year + 1, day=28)
+        if expiry > today:
+            break
+    head = head[: match.start(2)] + expiry.isoformat() + head[match.end(4):]
+    days = (expiry - today).days
+    value = round(float(renew.group(1)) * days / 365, 2)
+    amount = str(int(value)) if value == int(value) else f"{value:.2f}"
+    remain = _REMAIN_VALUE_RE.search(head)
+    if remain:
+        head = head[: remain.start(2)] + amount + head[remain.end(2):]
+    return head + sep + tail
 
 
 def _fix_premium_label(content: str) -> str:
@@ -525,6 +561,7 @@ async def _analyze_provider(post: dict, history: str, provider: str) -> Optional
             content = _strip_fx_note(content)
             content = _mark_inferred_expiry(content, post)
             content = _strip_boilerplate(content)
+            content = _fix_expiry_rollover(content)
             content = _fix_premium_label(content)
             content = _layout_market(content)
             content = _strip_tail_punct(content)
