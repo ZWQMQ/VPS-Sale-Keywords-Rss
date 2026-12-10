@@ -301,6 +301,24 @@ def section_allows(post_category, allowed, title: str, section_feed: bool) -> bo
     return has_trade_intent(title)
 
 
+_NON_BUY_SHOU_RE = re.compile(r"收(?:的|款|费|到|了|入|取|据|回|纳|管)|(?:刚|已|新|才|先|后)收")
+_SELL_MARK_RE = re.compile(r"出(?!乎)|售|卖|转(?!发)|溢价|push|到期|剩余价值|折价", re.I)
+
+
+def _is_buy_request(title: str) -> bool:
+    """标题里出现“收某物”这种求购写法（刚收的/收款/收管理费不算）。"""
+    text = title or ""
+    start = 0
+    while True:
+        pos = text.find("收", start)
+        if pos < 0:
+            return False
+        window = text[max(0, pos - 1): pos + 3]
+        if not _NON_BUY_SHOU_RE.search(window):
+            return True
+        start = pos + 1
+
+
 def is_blacklisted(post: dict, blacklist: list[dict]) -> Optional[str]:
     """命中黑名单则返回命中的词，否则 None。
 
@@ -320,6 +338,14 @@ def is_blacklisted(post: dict, blacklist: list[dict]) -> Optional[str]:
             continue
         mode = rule.get("match_mode") or "substring"
         title_only = mode == "substring" and len(keyword) == 1 and not keyword.isascii()
-        if matches(title if title_only else body, keyword, mode):
+        if title_only:
+            if keyword == "收":
+                if "收" in title and (_is_buy_request(title) or not _SELL_MARK_RE.search(title)):
+                    return keyword
+                continue
+            if matches(title, keyword, mode):
+                return keyword
+            continue
+        if matches(body, keyword, mode):
             return keyword
     return None
