@@ -432,6 +432,46 @@ def _fix_expiry_rollover(content: str) -> str:
     return head + sep + tail
 
 
+_TITLE_PRICE_RE = re.compile(r"^\s*(?:[【\[（(]\s*(?:出|出售|卖|售)\s*[】\]）)]\s*)?(\d{2,6})(?!\d)")
+_SALE_PRICE_RE = re.compile(r"(?:售价|出售价|价格)[:：][^；;\n]*")
+
+
+def _fix_sale_price_from_title(content: str, title: str) -> str:
+    """标题开头的裸数字是出售价（如「35 racknerd…」），不要用续费价当售价。"""
+    head, sep, tail = content.partition("【行情】")
+    match = _TITLE_PRICE_RE.match(title or "")
+    if not match or not _SALE_PRICE_RE.search(head):
+        return content
+    price = int(match.group(1))
+    if 1900 <= price <= 2100:
+        return content
+    head = _SALE_PRICE_RE.sub(f"售价：{price}元", head, count=1)
+    return head + sep + tail
+
+
+def _fix_remaining_value(content: str) -> str:
+    """年付且到期日在未来时，用续费价重算剩余价值；与帖子明确给出的值差太多则保留原值。"""
+    head, sep, tail = content.partition("【行情】")
+    expiry = _EXPIRY_RE.search(head)
+    renew = _RENEW_YEAR_RE.search(head)
+    stated = _REMAIN_VALUE_RE.search(head)
+    if not (expiry and renew and stated):
+        return content
+    try:
+        end = date(int(expiry.group(2)), int(expiry.group(3)), int(expiry.group(4)))
+    except ValueError:
+        return content
+    days = (end - datetime.now(timezone.utc).date()).days
+    if days <= 0:
+        return content
+    value = round(float(renew.group(1)) * days / 365, 2)
+    old = float(stated.group(2))
+    if old > 0 and abs(old - value) / value > 0.1:
+        return content
+    amount = str(int(value)) if value == int(value) else f"{value:.2f}"
+    return head[: stated.start(2)] + amount + head[stated.end(2):] + sep + tail
+
+
 def _fix_premium_label(content: str) -> str:
     """用售价和剩余价值重算溢价/折价，修正模型把方向写反的问题。"""
     head, sep, tail = content.partition("【行情】")
@@ -562,6 +602,8 @@ async def _analyze_provider(post: dict, history: str, provider: str) -> Optional
             content = _mark_inferred_expiry(content, post)
             content = _strip_boilerplate(content)
             content = _fix_expiry_rollover(content)
+            content = _fix_remaining_value(content)
+            content = _fix_sale_price_from_title(content, str(post.get("title") or ""))
             content = _fix_premium_label(content)
             content = _layout_market(content)
             content = _strip_tail_punct(content)
