@@ -1,0 +1,10 @@
+name: ci-probe
+on:
+  push:
+    branches: [dev]
+    paths: [.github/workflows/ci-probe.yml]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
