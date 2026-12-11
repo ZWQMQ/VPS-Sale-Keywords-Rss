@@ -227,6 +227,12 @@ _RENEW_ANNUAL_RE = re.compile(
     re.IGNORECASE,
 )
 _FX_USD_CNY_RE = re.compile(r"1\s*USD\s*[≈=~]\s*([\d.]+)\s*CNY", re.IGNORECASE)
+_STATED_REMAIN_RE = re.compile(r"(?:剩余价值|残值)\s*[:：]?\s*[¥￥]?\s*([\d,]+(?:\.\d+)?)(?![\.\d])(?!\s*(?:美元|美金|USD|usd|刀|\$))")
+
+
+def _amount(text: str) -> float:
+    """把 "66,150"、"￥66" 之类的写法转成数字。"""
+    return float(str(text).replace(",", "").replace("，", ""))
 
 
 def _parse_expiry(text: str) -> Optional[datetime]:
@@ -245,11 +251,33 @@ def _parse_expiry(text: str) -> Optional[datetime]:
     return None
 
 
+def _stated_remaining(post: dict, price: Optional[float] = None) -> Optional[float]:
+    """帖子自己写明的剩余价值/残值。数字和售价粘在一起时（残值66150包PUSH出）按售价拆开。"""
+    text = " ".join(str(post.get(k) or "") for k in ("title", "summary", "content"))
+    m = _STATED_REMAIN_RE.search(text)
+    if not m:
+        return None
+    raw = m.group(1)
+    if price and price > 0 and raw.endswith(str(int(price))) and len(raw) > len(str(int(price))):
+        raw = raw[: -len(str(int(price)))]
+    try:
+        num = _amount(raw)
+    except ValueError:
+        return None
+    return num if num > 0 else None
+
+
 def _remaining_hint(post: dict, today: str, fx: str) -> str:
     """给模型一条确定性的到期日/剩余价值提示，避免把 2027 当成 2026 计算。"""
     text = " ".join(
         str(x or "") for x in (post.get("title"), post.get("summary"), post.get("content"))
     )
+    stated = _stated_remaining(post)
+    if stated is not None:
+        return (
+            f"确定性提示：帖子写明残值/剩余价值 {stated:g} 元，剩余价值就取 {stated:g}，"
+            f"溢价 = 售价 − {stated:g}；不要再按续费价折算剩余价值。"
+        )
     expiry = _parse_expiry(text)
     renew = _RENEW_ANNUAL_RE.search(text)
     if not expiry or not renew:
@@ -258,7 +286,7 @@ def _remaining_hint(post: dict, today: str, fx: str) -> str:
         return ""
     try:
         current = datetime.strptime(today, "%Y-%m-%d")
-        price = float(renew.group(1))
+        price = _amount(renew.group(1))
     except ValueError:
         return ""
 
@@ -391,12 +419,12 @@ async def _switch(name: str, reason: str) -> None:
         logger.exception("AI 切换记录写入失败（切换已生效）")
 
 
-_PRICE_RE = re.compile(r"(?:售价|出售价|价格)[:：]\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*元?(?=\s*(?:[；;，,、]|$))")
-_REMAIN_RE = re.compile(r"剩余价值[:：]\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*元?(?=\s*(?:[；;，,、]|$))")
-_PREMIUM_LABEL_RE = re.compile(r"(溢价|折价)[:：]\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*元?(?=\s*(?:[；;，,、]|$))")
+_PRICE_RE = re.compile(r"(?:售价|出售价|价格)\s*[:：]?\s*[¥￥]?\s*([\d,]+(?:\.\d+)?)(?![\.\d])(?!\s*(?:美元|美金|USD|usd|刀|\$))")
+_REMAIN_RE = re.compile(r"剩余价值\s*[:：]?\s*[¥￥]?\s*([\d,]+(?:\.\d+)?)(?![\.\d])(?!\s*(?:美元|美金|USD|usd|刀|\$))")
+_PREMIUM_LABEL_RE = re.compile(r"(?:溢价|折价)\s*[:：]?\s*[¥￥]?\s*-?[\d,]+(?:\.\d+)?(?![\.\d])(?!\s*(?:美元|美金|USD|usd|刀|\$))\s*元?\s*(?:[（(]\s*(?:溢价|折价)\s*[）)])?")
 _EXPIRY_RE = re.compile(r"(推算到期日|到期日)[:：]\s*(?:推算\s*)?(\d{4})-(\d{1,2})-(\d{1,2})")
 _RENEW_YEAR_RE = re.compile(r"[￥¥]\s*(\d+(?:\.\d+)?)\s*/\s*年")
-_REMAIN_VALUE_RE = re.compile(r"(剩余价值[:：]\s*[¥￥]?\s*)(\d+(?:\.\d+)?)(\s*元?)(?=\s*(?:[；;，,、]|$))")
+_REMAIN_VALUE_RE = re.compile(r"(剩余价值\s*[:：]?\s*[¥￥]?\s*)([\d,]+(?:\.\d+)?(?![\.\d])(?!\s*(?:美元|美金|USD|usd|刀|\$)))(\s*元?)")
 
 
 def _fix_expiry_rollover(content: str) -> str:
@@ -424,7 +452,7 @@ def _fix_expiry_rollover(content: str) -> str:
             break
     head = head[: match.start(2)] + expiry.isoformat() + head[match.end(4):]
     days = (expiry - today).days
-    value = round(float(renew.group(1)) * days / 365, 2)
+    value = round(_amount(renew.group(1)) * days / 365, 2)
     amount = str(int(value)) if value == int(value) else f"{value:.2f}"
     remain = _REMAIN_VALUE_RE.search(head)
     if remain:
@@ -445,29 +473,40 @@ def _fix_sale_price_from_title(content: str, title: str) -> str:
     price = int(match.group(1))
     if 1900 <= price <= 2100:
         return content
-    head = _SALE_PRICE_RE.sub(f"售价：{price}元", head, count=1)
+    head = _SALE_PRICE_RE.sub(f"售价：{price}元", head)
+    matches = list(_SALE_PRICE_RE.finditer(head))
+    for extra in reversed(matches[1:]):
+        end = extra.end()
+        if head[end:end + 1] in ("；", ";"):
+            end += 1
+        head = head[: extra.start()] + head[end:]
     return head + sep + tail
 
 
-def _fix_remaining_value(content: str) -> str:
-    """年付且到期日在未来时，用续费价重算剩余价值；与帖子明确给出的值差太多则保留原值。"""
+def _fix_remaining_value(content: str, post: Optional[dict] = None) -> str:
+    """剩余价值：帖子自己写了残值就用帖子的；否则按到期日与续费价重算。"""
     head, sep, tail = content.partition("【行情】")
-    expiry = _EXPIRY_RE.search(head)
-    renew = _RENEW_YEAR_RE.search(head)
     stated = _REMAIN_VALUE_RE.search(head)
-    if not (expiry and renew and stated):
+    if not stated:
         return content
-    try:
-        end = date(int(expiry.group(2)), int(expiry.group(3)), int(expiry.group(4)))
-    except ValueError:
-        return content
-    days = (end - datetime.now(timezone.utc).date()).days
-    if days <= 0:
-        return content
-    value = round(float(renew.group(1)) * days / 365, 2)
-    old = float(stated.group(2))
-    if old > 0 and abs(old - value) / value > 0.1:
-        return content
+    price_match = _PRICE_RE.search(head)
+    price = _amount(price_match.group(1)) if price_match else None
+    post_value = _stated_remaining(post or {}, price)
+    if post_value is not None:
+        value = post_value
+    else:
+        expiry = _EXPIRY_RE.search(head)
+        renew = _RENEW_YEAR_RE.search(head)
+        if not (expiry and renew):
+            return content
+        try:
+            end = date(int(expiry.group(2)), int(expiry.group(3)), int(expiry.group(4)))
+        except ValueError:
+            return content
+        days = (end - datetime.now(timezone.utc).date()).days
+        if days <= 0:
+            return content
+        value = round(_amount(renew.group(1)) * days / 365, 2)
     amount = str(int(value)) if value == int(value) else f"{value:.2f}"
     return head[: stated.start(2)] + amount + head[stated.end(2):] + sep + tail
 
@@ -480,7 +519,7 @@ def _fix_premium_label(content: str) -> str:
     label = _PREMIUM_LABEL_RE.search(head)
     if not (price and remain and label):
         return content
-    diff = round(float(price.group(1)) - float(remain.group(1)), 2)
+    diff = round(_amount(price.group(1)) - _amount(remain.group(1)), 2)
     name = "溢价" if diff >= 0 else "折价"
     value = abs(diff)
     amount = str(int(value)) if value == int(value) else f"{value:.2f}".rstrip("0").rstrip(".")
@@ -602,7 +641,7 @@ async def _analyze_provider(post: dict, history: str, provider: str) -> Optional
             content = _mark_inferred_expiry(content, post)
             content = _strip_boilerplate(content)
             content = _fix_expiry_rollover(content)
-            content = _fix_remaining_value(content)
+            content = _fix_remaining_value(content, post)
             content = _fix_sale_price_from_title(content, str(post.get("title") or ""))
             content = _fix_premium_label(content)
             content = _layout_market(content)

@@ -11,10 +11,10 @@ class FixedDateTime(datetime):
         return datetime(2026, 12, 11, 2, 30, tzinfo=timezone.utc)
 
 
-def render(content, title):
+def render(content, title, post=None):
     with patch.object(ai, "datetime", FixedDateTime):
         content = ai._fix_expiry_rollover(content)
-        content = ai._fix_remaining_value(content)
+        content = ai._fix_remaining_value(content, post)
         content = ai._fix_sale_price_from_title(content, title)
         return ai._fix_premium_label(content)
 
@@ -40,11 +40,33 @@ class TitlePriceTests(unittest.TestCase):
         fixed = render(content, "[出] racknerd 1c1g")
         self.assertIn("售价：150元", fixed)
 
-    def test_stated_remaining_far_from_formula_is_kept(self):
+    def test_stated_remaining_in_post_is_kept(self):
         content = "【概况】售价：100元；续费价：￥68.84/年；到期日：2027-02-24；剩余价值：￥5；溢价：95元"
-        fixed = render(content, "100 出 racknerd")
+        post = {"title": "100 出 racknerd", "summary": "年付68.84，剩余价值5元，100包push出"}
+        fixed = render(content, "100 出 racknerd", post)
         self.assertIn("剩余价值：￥5", fixed)
         self.assertIn("溢价：95元", fixed)
+
+    def test_duplicated_sale_price_fields_collapsed(self):
+        content = "【概况】售价：150元；剩余价值：￥66；出售价：￥150；溢价：84元"
+        fixed = render(content, "150 出 HaloSG SG Standard")
+        self.assertEqual(fixed.count("售价：150元"), 1)
+        self.assertNotIn("出售价", fixed)
+
+    def test_formula_used_when_post_states_nothing(self):
+        content = "【概况】售价：100元；续费价：￥68.84/年；到期日：2027-02-24；剩余价值：￥5；溢价：95元"
+        fixed = render(content, "100 出 racknerd")
+        self.assertIn("剩余价值：￥14.15", fixed)
+
+    def test_residual_value_glued_to_price(self):
+        content = (
+            "【概况】售价：150元；续费价：￥120.42/年；推算到期日：2027-12-08；"
+            "剩余价值：￥11.88；溢价：138.12元"
+        )
+        post = {"title": "150 出 HaloSG SG Standard", "summary": "年付18刀的机器残值66150包PUSH出"}
+        fixed = render(content, "150 出 HaloSG SG Standard", post)
+        self.assertIn("剩余价值：￥66", fixed)
+        self.assertIn("溢价：84元", fixed)
 
 
 if __name__ == "__main__":
