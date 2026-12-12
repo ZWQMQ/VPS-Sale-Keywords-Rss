@@ -14,6 +14,7 @@ from telegram.constants import ParseMode
 import bot
 import config
 import storage
+import webhook
 
 logger = logging.getLogger(__name__)
 
@@ -175,20 +176,30 @@ async def tick(context) -> None:
     if not _due(now):
         return
     text = build_report()
-    ok = await bot._send_with_retry(
-        context.bot,
-        config.ALLOWED_USER_ID,
-        text,
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-    )
-    if ok:
+    tg_on = bot._telegram_enabled()
+    hook_on = bot._webhook_enabled() and webhook.is_configured()
+    if not tg_on and not hook_on:
         _mark_sent(now)
-        logger.info("溢价榜已推送")
+        logger.info("溢价榜：推送通道均关闭，跳过")
+        return
+    ok = False
+    if tg_on:
+        ok = await bot._send_with_retry(
+            context.bot,
+            config.ALLOWED_USER_ID,
+            text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    hook_ok = False
+    if hook_on:
         try:
-            await bot._forward_to_webhooks(build_report_plain())
+            hook_ok = await bot._forward_to_webhooks(build_report_plain())
         except Exception as exc:
             logger.error("溢价榜 webhook 转发失败: %s", exc)
+    if ok or hook_ok:
+        _mark_sent(now)
+        logger.info("溢价榜已推送（TG %s / Webhook %s）", ok, hook_ok)
     else:
         logger.warning("溢价榜推送失败，下轮重试")
 

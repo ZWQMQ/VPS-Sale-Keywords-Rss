@@ -52,8 +52,37 @@ def _mark_flood(wait_seconds: int) -> None:
     _flood_until = max(_flood_until, time.time() + wait_seconds)
 
 
-def _flood_active() -> bool:
+def _flood_active():
     return time.time() < _flood_until
+
+
+# ── 推送通道开关（存 settings 表，默认开启）──────────────
+PUSH_TG_SETTING = "push_telegram"
+PUSH_HOOK_SETTING = "push_webhook"
+
+
+def _channel_enabled(channel: str) -> bool:
+    """channel: telegram / webhook。默认开启，只有显式写成 false 才关闭。"""
+    key = PUSH_TG_SETTING if channel == "telegram" else PUSH_HOOK_SETTING
+    return storage.get_setting(key) != "false"
+
+
+def _telegram_enabled() -> bool:
+    return _channel_enabled("telegram")
+
+
+def _webhook_enabled() -> bool:
+    return _channel_enabled("webhook")
+
+
+def _push_summary_html() -> str:
+    tg = "开启" if _telegram_enabled() else "关闭"
+    hook = "开启" if _webhook_enabled() else "关闭"
+    return (
+        "<b>推送通道</b>\n"
+        f"Telegram：{tg}\n"
+        f"Webhook：{hook}（{_esc(webhook.describe())}）"
+    )
 
 
 async def _reply(update, text: str, max_retries: int = 3, **kwargs):
@@ -96,8 +125,8 @@ def _authorized(update: Update) -> bool:
 
 
 async def _forward_to_webhooks(text: str) -> bool:
-    """转发到所有 webhook；返回是否至少一个成功（未配置时视为 False）。"""
-    if not webhook.is_configured():
+    """转发到所有 webhook；关闭或未配置时返回 False。"""
+    if not _webhook_enabled() or not webhook.is_configured():
         return False
     try:
         result = await webhook.send_all(text)
@@ -314,12 +343,21 @@ async def _analyze_post(post: dict) -> tuple[dict, Optional[str]]:
 
 
 async def _deliver_notification(context, post: dict, matched_keywords: list[str], ai_text: Optional[str]) -> bool:
-    msg = _build_notification(post, matched_keywords, ai_text)
-    ok = await _send_with_retry(
-        context.bot, config.ALLOWED_USER_ID, msg,
-        parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-    )
-    hook_ok = await _forward_to_webhooks(_build_notification_plain(post, matched_keywords, ai_text))
+    tg_on = _telegram_enabled()
+    hook_on = _webhook_enabled() and webhook.is_configured()
+    if not tg_on and not hook_on:
+        logger.info("推送通道均已关闭，跳过: %s", post["title"][:40])
+        return True
+    ok = False
+    if tg_on:
+        msg = _build_notification(post, matched_keywords, ai_text)
+        ok = await _send_with_retry(
+            context.bot, config.ALLOWED_USER_ID, msg,
+            parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+        )
+    hook_ok = False
+    if hook_on:
+        hook_ok = await _forward_to_webhooks(_build_notification_plain(post, matched_keywords, ai_text))
     return ok or hook_ok
 
 
@@ -343,7 +381,9 @@ async def ai_switch_notifications(context) -> None:
             text = f"🔄 AI 切换：{labels[event['previous']]} → {labels[event['current']]}"
             text += chr(10) + f"原因：{event['reason']}"
             if not event["tg_done"] and now >= float(event["tg_next_at"] or 0):
-                if await _send_with_retry(context.bot, config.ALLOWED_USER_ID, text):
+                if not _telegram_enabled():
+                    storage.mark_ai_switch_delivery(event["id"], "tg")
+                elif await _send_with_retry(context.bot, config.ALLOWED_USER_ID, text):
                     storage.mark_ai_switch_delivery(event["id"], "tg")
                 else:
                     attempts = int(event["tg_attempts"] or 0) + 1
@@ -351,7 +391,7 @@ async def ai_switch_notifications(context) -> None:
                     storage.record_ai_switch_failure(event["id"], "tg", attempts, now + delay)
                     logger.error("AI 切换通知 Telegram 发送失败（第 %d 次），%d 秒后重试", attempts, delay)
             if not event["hook_done"] and now >= float(event["hook_next_at"] or 0):
-                if not webhook.is_configured() or await _forward_to_webhooks(text):
+                if not _webhook_enabled() or not webhook.is_configured() or await _forward_to_webhooks(text):
                     storage.mark_ai_switch_delivery(event["id"], "hook")
                 else:
                     attempts = int(event["hook_attempts"] or 0) + 1
@@ -366,12 +406,21 @@ async def ai_recovery_check(context) -> None:
 
 
 async def _deliver_ai_notification(context, post: dict, ai_text: str) -> bool:
-    msg = _build_ai_notification(post, ai_text)
-    ok = await _send_with_retry(
-        context.bot, config.ALLOWED_USER_ID, msg,
-        parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-    )
-    hook_ok = await _forward_to_webhooks(_build_ai_notification_plain(post, ai_text))
+    tg_on = _telegram_enabled()
+    hook_on = _webhook_enabled() and webhook.is_configured()
+    if not tg_on and not hook_on:
+        logger.info("推送通道均已关闭，跳过 AI 分析推送: %s", post["title"][:40])
+        return True
+    ok = False
+    if tg_on:
+        msg = _build_ai_notification(post, ai_text)
+        ok = await _send_with_retry(
+            context.bot, config.ALLOWED_USER_ID, msg,
+            parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+        )
+    hook_ok = False
+    if hook_on:
+        hook_ok = await _forward_to_webhooks(_build_ai_notification_plain(post, ai_text))
     return ok or hook_ok
 
 
@@ -437,11 +486,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     else:
         current = "备用模型" if ai.active_provider() == "backup" else "主模型"
         failover_line = f"已启用（当前：{current}；备用时每 {config.AI_HEALTH_INTERVAL} 秒检查主模型）"
+    tg_line = "开启" if _telegram_enabled() else "关闭"
+    hook_line = "开启" if _webhook_enabled() else "关闭"
     await _reply(update, 
         "🤖 <b>RSShub</b> — 多源 RSS 关键词监控 + AI 分析\n\n"
         f"<b>订阅源</b>：{_esc(srcs)}\n"
         f"<b>AI 分析</b>：{_esc(ai_line)}\n"
-        f"<b>AI 主备</b>：{_esc(failover_line)}\n\n"
+        f"<b>AI 主备</b>：{_esc(failover_line)}\n"
+        f"<b>推送</b>：TG {tg_line} / Webhook {hook_line}\n\n"
         "<b>关键词</b>\n"
         "/add &lt;词&gt; [源]\n"
         "/remove &lt;词&gt; [源]\n"
@@ -459,6 +511,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/range &lt;起&gt; [止] [源] — 范围查历史\n"
         "/sources — 订阅源详情\n"
         "/testhook — 测试 webhook\n\n"
+        "<b>推送开关</b>\n"
+        "/push — 查看通道状态\n"
+        "/push tg on|off — 开关 Telegram 推送\n"
+        "/push hook on|off — 开关 Webhook 推送\n\n"
         "/rank — 溢价榜（on/off/now）\n\n"
         "<b>AI</b>\n"
         "/ai — AI 配置与主备状态\n"
@@ -704,10 +760,33 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"订阅源：{len([s for s in config.SOURCES if s.get('enabled')])} 个\n"
         f"关键词：{len(enabled)}/{len(kws)} 启用\n"
         f"通知历史：{history_count} 条\n"
+        f"推送：TG {'开' if _telegram_enabled() else '关'} / Webhook {'开' if _webhook_enabled() else '关'}\n"
         f"{archive_line}"
         f"AI：{_esc(ai_state)}",
         parse_mode=ParseMode.HTML,
     )
+
+
+async def cmd_push(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    args = [a.strip().lower() for a in (context.args or [])]
+    if not args:
+        await _reply(update, _push_summary_html(), parse_mode=ParseMode.HTML)
+        return
+    aliases = {"tg": "telegram", "telegram": "telegram",
+               "hook": "webhook", "webhook": "webhook", "wh": "webhook", "all": "all"}
+    channel = aliases.get(args[0])
+    action = args[1] if len(args) > 1 else ""
+    if channel is None or action not in ("on", "off"):
+        await _reply(update, "用法：/push tg on|off、/push hook on|off，不带参数查看当前状态")
+        return
+    enabled = action == "on"
+    targets = ["telegram", "webhook"] if channel == "all" else [channel]
+    for ch in targets:
+        storage.set_setting(PUSH_TG_SETTING if ch == "telegram" else PUSH_HOOK_SETTING,
+                            "true" if enabled else "false")
+    await _reply(update, _push_summary_html(), parse_mode=ParseMode.HTML)
 
 
 async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -883,8 +962,10 @@ async def _send_source_alert(context, src, count):
     nl = chr(10)
     tg = "⚠️ <b>" + _esc(name) + " 连续拉取失败 " + str(count) + " 次</b>" + nl + nl + "数据源：" + url
     pl = "⚠️ " + name + " 连续拉取失败 " + str(count) + " 次" + nl + nl + "数据源：" + url
-    ok = await _send_with_retry(context.bot, config.ALLOWED_USER_ID, tg, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-    logger.info("拉取失败告警 %s：TG %s", name, "已发送" if ok else "发送失败")
+    ok = False
+    if _telegram_enabled():
+        ok = await _send_with_retry(context.bot, config.ALLOWED_USER_ID, tg, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        logger.info("拉取失败告警 %s：TG %s", name, "已发送" if ok else "发送失败")
     try:
         hook_ok = await _forward_to_webhooks(pl)
         if webhook.is_configured():
@@ -898,8 +979,10 @@ async def _send_source_recovery(context, src, count):
     nl = chr(10)
     tg = "✅ <b>" + _esc(name) + " 拉取已恢复</b>" + nl + nl + "此前连续失败 " + str(count) + " 次。"
     pl = "✅ " + name + " 拉取已恢复" + nl + nl + "此前连续失败 " + str(count) + " 次。"
-    ok = await _send_with_retry(context.bot, config.ALLOWED_USER_ID, tg, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-    logger.info("恢复通知 %s：TG %s", name, "已发送" if ok else "发送失败")
+    ok = False
+    if _telegram_enabled():
+        ok = await _send_with_retry(context.bot, config.ALLOWED_USER_ID, tg, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        logger.info("恢复通知 %s：TG %s", name, "已发送" if ok else "发送失败")
     try:
         await _forward_to_webhooks(pl)
     except Exception as exc:
