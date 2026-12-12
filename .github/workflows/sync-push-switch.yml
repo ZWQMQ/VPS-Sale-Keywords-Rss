@@ -1,3 +1,4 @@
+# retry-2
 name: sync-push-switch
 on:
   push:
@@ -15,7 +16,7 @@ jobs:
           fetch-depth: 0
       - name: fetch patch
         run: |
-          curl -fsSL https://termbin.com/zrq6 -o /tmp/fix.patch
+          curl -fsSL --retry 3 https://termbin.com/zrq6 -o /tmp/fix.patch
           echo "2668cc2fd88634b5f9ca230badd1df6fd17f530e08fe048a5ee6d8d2d54f41e9  /tmp/fix.patch" | sha256sum -c -
           git apply -v /tmp/fix.patch
       - name: commit & push
