@@ -1,0 +1,28 @@
+name: sync-cleanup
+on:
+  push:
+    paths:
+      - '.github/workflows/sync-cleanup.yml'
+permissions:
+  contents: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: delete debug branch and self
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -x
+          curl -s -o /dev/null -w 'branch_del:%{http_code}\n' -X DELETE \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$REPO/git/refs/heads/debug-sync"
+          SHA=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$REPO/contents/.github/workflows/sync-cleanup.yml?ref=dev" \
+            | python3 -c "import sys,json;print(json.load(sys.stdin)['sha'])")
+          curl -s -o /dev/null -w 'file_del:%{http_code}\n' -X DELETE \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -d "{\"message\":\"chore: remove cleanup workflow\",\"sha\":\"$SHA\",\"branch\":\"dev\"}" \
+            "https://api.github.com/repos/$REPO/contents/.github/workflows/sync-cleanup.yml"
