@@ -32,6 +32,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             mock(storage, 'log_notification', side_effect=lambda *a, **kw: records.append(a))
             mock(monitor, 'fetch_source', new=AsyncMock(return_value=posts))
             mock(bot.ai, 'is_enabled', return_value=False)
+            mock(bot.webhook, 'is_configured', return_value=True)
             mock(bot, '_deliver_notification', new=AsyncMock(return_value=True))
             mock(bot, '_send_with_retry', new=AsyncMock(side_effect=tg_results))
             mock(bot, '_forward_to_webhooks', new=AsyncMock(side_effect=hook_results))

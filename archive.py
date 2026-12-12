@@ -346,19 +346,20 @@ def archive_pending(
 
             for month, month_rows in buckets.items():
                 _append_to_archive(archive_dir, month, month_rows)
-                per_month[month] = per_month.get(month, 0) + len(month_rows)
 
-            # 先写完归档再删热库；分批删，避免 SQLite 变量数量上限
-            for i in range(0, len(keys), 400):
-                chunk = keys[i : i + 400]
-                placeholders = ",".join("?" for _ in chunk)
-                conn.execute(
-                    f"DELETE FROM feed_items WHERE post_key IN ({placeholders})",
-                    chunk,
+            # 只删除读取时的同一版本。独立归档进程运行期间，轮询可能
+            # 已刷新标题/last_seen；保留新版本，避免删掉刚重新活跃的帖子。
+            unchanged = " AND ".join(f"{field} IS ?" for field in FIELDS)
+            deleted = 0
+            for month, month_rows in buckets.items():
+                cur = conn.executemany(
+                    f"DELETE FROM feed_items WHERE {unchanged}", month_rows,
                 )
+                deleted += cur.rowcount
+                per_month[month] = per_month.get(month, 0) + cur.rowcount
             conn.commit()
 
-            archived += len(keys)
+            archived += deleted
             if len(rows) < batch_size:
                 break
     finally:

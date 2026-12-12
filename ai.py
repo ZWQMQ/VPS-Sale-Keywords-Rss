@@ -153,8 +153,8 @@ _AI_EXPIRY_RE = re.compile(r"(到期日|到期)[：:]\s*(20\d{2}[-/年]\d{1,2}[-
 
 def _mark_inferred_expiry(text: str, post: dict) -> str:
     """原帖没有明确到期日时，把 AI 算出的到期日标成“推算”，避免当事实。"""
-    raw = (post.get("content") or "") + " " + (post.get("summary") or "")
-    if _POST_EXPIRY_RE.search(raw):
+    raw = " ".join(str(post.get(k) or "") for k in ("title", "summary", "content"))
+    if _POST_EXPIRY_RE.search(raw) or _parse_expiry(raw):
         return text
     out = []
     for line in text.splitlines():
@@ -388,6 +388,7 @@ def _http_failure(status: int) -> str:
 
 
 _active_provider = "primary"
+_switch_generation = 0
 _switch_lock = asyncio.Lock()
 
 
@@ -407,11 +408,12 @@ def _provider(name: str) -> tuple[str, str, str, bool]:
 
 async def _switch(name: str, reason: str) -> None:
     """切换状态并持久化通知。记录写入失败不回滚已生效的切换。"""
-    global _active_provider
+    global _active_provider, _switch_generation
     if name == _active_provider:
         return
     previous = _active_provider
     _active_provider = name
+    _switch_generation += 1
     logger.warning("AI 切换 %s -> %s: %s", previous, name, reason)
     try:
         await asyncio.to_thread(storage.add_ai_switch_event, previous, name, reason)
@@ -427,11 +429,14 @@ _RENEW_YEAR_RE = re.compile(r"[￥¥]\s*(\d+(?:\.\d+)?)\s*/\s*年")
 _REMAIN_VALUE_RE = re.compile(r"(剩余价值\s*[:：]?\s*[¥￥]?\s*)([\d,]+(?:\.\d+)?(?![\.\d])(?!\s*(?:美元|美金|USD|usd|刀|\$)))(\s*元?)")
 
 
-def _fix_expiry_rollover(content: str) -> str:
-    """推算到期日早于今天时，按年顺延到未来，并重算剩余价值。"""
+def _fix_expiry_rollover(content: str, post: Optional[dict] = None) -> str:
+    """仅顺延推算日期；原帖明确给出的到期日必须保留。"""
     head, sep, tail = content.partition("【行情】")
     match = _EXPIRY_RE.search(head)
-    if not match:
+    raw = " ".join(str((post or {}).get(k) or "") for k in ("title", "summary", "content"))
+    if not match or _parse_expiry(raw) or _POST_EXPIRY_RE.search(raw):
+        return content
+    if "推算" not in match.group(0):
         return content
     renew = _RENEW_YEAR_RE.search(head)
     if not renew:
@@ -461,7 +466,16 @@ def _fix_expiry_rollover(content: str) -> str:
 
 
 _TITLE_PRICE_RE = re.compile(r"^\s*(?:[【\[（(]\s*(?:出|出售|卖|售)\s*[】\]）)]\s*)?(\d{2,6})(?!\d)")
-_SALE_PRICE_RE = re.compile(r"(?:售价|出售价|价格)[:：][^；;\n]*")
+_SALE_PRICE_RE = re.compile(
+    r"(?:出售价|售价|价格)[:：]\s*(?:[$€£¥￥]\s*)?\d[\d,]*(?:\.\d+)?"
+    r"(?:\s*(?:美元|美金|欧元|日元|USD|EUR|JPY|CNY|RMB|元|刀|欧|[rR]))?"
+    r"(?:\s*/\s*(?:年|月|季|天|[ymd]))?"
+    r"(?:\s*[（(][^（）()\n]*[）)])?", re.IGNORECASE,
+)
+_TITLE_NON_PRICE_RE = re.compile(
+    r"^\s*(?:[.,，]\d|(?:USD[T]?|EUR|JPY|GBP|AUD|CAD|HKD)\b|美元|美金|刀|欧元|欧|日元|英镑|港币|[$€£]|"
+    r"[oO](?![a-zA-Z])|(?:[kmg]?bps|[cCgGtTmMkK](?:[bB])?)\b|核|[年个月天]|[%％])", re.IGNORECASE,
+)
 
 
 def _fix_sale_price_from_title(content: str, title: str) -> str:
@@ -471,7 +485,11 @@ def _fix_sale_price_from_title(content: str, title: str) -> str:
     if not match or not _SALE_PRICE_RE.search(head):
         return content
     price = int(match.group(1))
-    if 1900 <= price <= 2100:
+    suffix = (title or "")[match.end():]
+    if 1900 <= price <= 2100 or _TITLE_NON_PRICE_RE.match(suffix):
+        return content
+    # 连写的英文通常是型号/配置（如 100Mbps），不是裸价格。
+    if suffix and re.match(r"[a-zA-Z]", suffix) and not re.match(r"[rR](?:\s|出|卖|售|转|$)", suffix):
         return content
     head = _SALE_PRICE_RE.sub(f"售价：{price}元", head)
     matches = list(_SALE_PRICE_RE.finditer(head))
@@ -531,6 +549,7 @@ async def analyze(post: dict, history: str = "") -> Optional[str]:
     if not is_enabled():
         raise AIAnalysisError("AI 未启用，或 API 地址/密钥未配置")
     selected = _active_provider
+    generation = _switch_generation
     try:
         return await _analyze_provider(post, history, selected)
     except AIAnalysisError as selected_error:
@@ -541,7 +560,7 @@ async def analyze(post: dict, history: str = "") -> Optional[str]:
             except AIAnalysisError as primary_error:
                 raise AIAnalysisError(f"备用模型失败：{selected_error}；主模型失败：{primary_error}") from None
             async with _switch_lock:
-                if _active_provider == "backup":
+                if _active_provider == "backup" and _switch_generation == generation:
                     await _switch("primary", "备用模型失败，主模型分析成功")
             return result
         if not backup_configured():
@@ -551,7 +570,7 @@ async def analyze(post: dict, history: str = "") -> Optional[str]:
         except AIAnalysisError as backup_error:
             raise AIAnalysisError(f"主模型失败：{selected_error}；备用模型失败：{backup_error}") from None
         async with _switch_lock:
-            if _active_provider == "primary":
+            if _active_provider == "primary" and _switch_generation == generation:
                 await _switch("backup", str(selected_error))
         return result
 
@@ -559,6 +578,7 @@ async def analyze(post: dict, history: str = "") -> Optional[str]:
 async def check_primary_recovery() -> bool:
     if _active_provider != "backup" or not is_enabled():
         return False
+    generation = _switch_generation
     # 使用真实分析路径（含联网工具、解析和格式校验），避免短探针成功但实际分析失败。
     probe = {"title": "测试：虚拟主机 1核1G 月付 5 美元", "summary": "主备模型恢复探测", "category": "", "source_name": ""}
     try:
@@ -567,7 +587,7 @@ async def check_primary_recovery() -> bool:
         logger.info("主模型恢复检查失败: %s", exc)
         return False
     async with _switch_lock:
-        if _active_provider != "backup":
+        if _active_provider != "backup" or _switch_generation != generation:
             return False
         await _switch("primary", "主模型分析检查通过")
     return True
@@ -640,7 +660,7 @@ async def _analyze_provider(post: dict, history: str, provider: str) -> Optional
             content = _strip_fx_note(content)
             content = _mark_inferred_expiry(content, post)
             content = _strip_boilerplate(content)
-            content = _fix_expiry_rollover(content)
+            content = _fix_expiry_rollover(content, post)
             content = _fix_remaining_value(content, post)
             content = _fix_sale_price_from_title(content, str(post.get("title") or ""))
             content = _fix_premium_label(content)

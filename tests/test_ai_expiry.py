@@ -36,7 +36,7 @@ class ExpiryRolloverTests(unittest.TestCase):
         self.assertEqual(self.fix(content), content)
 
     def test_leap_day_rollover(self):
-        content = "【概况】售价：100元；续费价：￥120/年；到期日：2024-02-29；剩余价值：￥0；溢价：100元"
+        content = "【概况】售价：100元；续费价：￥120/年；推算到期日：2024-02-29；剩余价值：￥0；溢价：100元"
         fixed = self.fix(content)
         self.assertIn("2027-02-28", fixed)
 

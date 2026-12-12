@@ -121,7 +121,7 @@ async def send_all(text: str) -> dict[str, bool]:
     Returns {webhook_name: success}. Never raises — a total failure to even
     start the session is logged and reported as all-False.
     """
-    hooks = getattr(config, "WEBHOOKS", [])
+    hooks = config._unique_webhook_names(getattr(config, "WEBHOOKS", []))
     if not hooks:
         return {}
 

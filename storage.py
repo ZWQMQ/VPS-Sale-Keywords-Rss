@@ -546,6 +546,20 @@ def get_history(limit: int = 10) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def notifications_since(since: str) -> list[dict]:
+    """排行窗口内全部通知，先按帖子聚合，不预先截断候选集合。"""
+    with _posts_conn() as conn:
+        rows = conn.execute(
+            """SELECT post_key, source, title, link, MAX(sent_at) AS sent_at
+               FROM notifications
+               WHERE sent_at >= ?
+               GROUP BY post_key
+               ORDER BY sent_at DESC""",
+            (since,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def cleanup_old_notifications(keep_days: int = 30, interval: Optional[int] = None) -> None:
     interval = config.MAINTENANCE_INTERVAL_SECONDS if interval is None else interval
     if not _maintenance_due("notifications", interval):

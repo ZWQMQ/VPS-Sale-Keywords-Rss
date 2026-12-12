@@ -229,6 +229,23 @@ AI_USER_PROMPT: str = os.getenv("AI_USER_PROMPT", "").strip() or (
 
 
 # ── Webhook fan-out ────────────────────────────────────
+def _unique_webhook_names(hooks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """保留端点顺序，为重名端点分配不与任何原名冲突的标识。"""
+    reserved = {str(h.get("name") or "webhook") for h in hooks}
+    used: set[str] = set()
+    result = []
+    for hook in hooks:
+        name = str(hook.get("name") or "webhook")
+        unique = name
+        number = 2
+        while unique in used or (unique != name and unique in reserved):
+            unique = f"{name} ({number})"
+            number += 1
+        used.add(unique)
+        result.append({**hook, "name": unique})
+    return result
+
+
 def _parse_wecom_urls(raw: str) -> list[dict[str, Any]]:
     hooks: list[dict[str, Any]] = []
     for i, url in enumerate(
@@ -273,7 +290,7 @@ def _parse_webhook_urls(raw: str) -> list[dict[str, Any]]:
 
 WECOM_WEBHOOK_URL: str = os.getenv("WECOM_WEBHOOK_URL", "")
 WEBHOOK_URLS: str = os.getenv("WEBHOOK_URLS", "")
-WEBHOOKS: list[dict[str, Any]] = _parse_wecom_urls(WECOM_WEBHOOK_URL) + _parse_webhook_urls(
-    WEBHOOK_URLS
+WEBHOOKS: list[dict[str, Any]] = _unique_webhook_names(
+    _parse_wecom_urls(WECOM_WEBHOOK_URL) + _parse_webhook_urls(WEBHOOK_URLS)
 )
 WEBHOOK_LOG_TO_HISTORY: bool = _bool("WEBHOOK_LOG_TO_HISTORY", False)

@@ -14,6 +14,10 @@ class FailoverTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.old = config.DATABASE_PATH
         config.DATABASE_PATH = os.path.join(self.tmp.name, "db")
+        posts = patch.object(config, "POSTS_DB_PATH", os.path.join(self.tmp.name, "posts.db"))
+        posts.start()
+        self.addCleanup(posts.stop)
+        storage.init_db()
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(setattr, config, "DATABASE_PATH", self.old)
         ai._active_provider = "primary"

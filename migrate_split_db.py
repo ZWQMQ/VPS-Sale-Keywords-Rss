@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import argparse
-import shutil
+from contextlib import closing
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -58,6 +58,15 @@ def main() -> int:
         print(f"旧库不存在: {old_path}")
         return 2
 
+    # dry-run 只读打开旧库，不初始化 schema、不创建目标库或切换 WAL。
+    if not args.apply:
+        with closing(sqlite3.connect(f"{old_path.as_uri()}?mode=ro", uri=True)) as check:
+            existing = [t for t in POST_TABLES if table_exists(check, t)]
+            for table in existing:
+                print(f"  {table}: {count(check, 'main', table)} 行（dry-run，未写入）")
+            print("加 --apply 执行迁移" if existing else "无待迁移表")
+        return 0
+
     # 保证帖子库 schema 存在
     storage.init_db(allow_legacy=True)
 
@@ -74,18 +83,14 @@ def main() -> int:
                 print(f"  {table}: 旧库无此表，跳过")
             return 0
 
-        if not args.apply:
-            for table in existing:
-                print(f"  {table}: {count(old, 'main', table)} 行（dry-run，未写入）")
-            print("加 --apply 执行迁移")
-            return 0
-
         # 停容器后配置库没有写入，仍做一份备份保险
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
         backup_dir = old_path.parent / "backups"
         backup_dir.mkdir(parents=True, exist_ok=True)
         backup = backup_dir / f"{old_path.name}.pre-split-{ts}"
-        shutil.copy2(old_path, backup)
+        # SQLite backup API 同时包含尚在 WAL 中的已提交数据。
+        with closing(sqlite3.connect(str(backup))) as backup_conn:
+            old.backup(backup_conn)
         print(f"配置库备份: {backup}")
 
         new.execute("ATTACH DATABASE ? AS legacy", (str(old_path),))
@@ -100,16 +105,17 @@ def main() -> int:
                     rows,
                 )
                 print(f"  {table}: 读取 {len(rows)} 行")
-            new.commit()
 
             ok = True
             for table, key in POST_TABLES.items():
                 if table not in existing:
                     continue
+                cols = [r[1] for r in new.execute(f"PRAGMA legacy.table_info({table})")]
+                col_sql = ", ".join(cols)
                 missing = new.execute(
                     f"SELECT COUNT(*) FROM ("
-                    f"  SELECT {key} FROM legacy.{table}"
-                    f"  EXCEPT SELECT {key} FROM main.{table}"
+                    f"  SELECT {col_sql} FROM legacy.{table}"
+                    f"  EXCEPT SELECT {col_sql} FROM main.{table}"
                     f")"
                 ).fetchone()[0]
                 old_count = count(new, "legacy", table)
@@ -120,7 +126,8 @@ def main() -> int:
                 print(f"  {table}: 旧 {old_count} / 新 {new_count} — {status}")
 
             if not ok:
-                print("校验失败，未删除旧表；请检查后再试")
+                new.rollback()
+                print("校验失败（主键冲突或内容不一致），已回滚复制，未删除旧表；请检查后再试")
                 return 1
 
             if args.keep_old:
@@ -128,9 +135,10 @@ def main() -> int:
             else:
                 for table in existing:
                     new.execute(f"DROP TABLE legacy.{table}")
-                new.commit()
                 print("已删除旧库中的帖子表")
+            new.commit()
         finally:
+            new.rollback()
             new.execute("DETACH DATABASE legacy")
 
         # 旧表已从配置库删除，压缩配置库（帖子库不在这里 VACUUM）

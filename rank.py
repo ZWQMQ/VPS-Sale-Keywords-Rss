@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import html
+import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -78,7 +79,7 @@ def collect(top_n: int | None = None, days: int | None = None) -> list[dict]:
     top_n = top_n or config.RANK_TOP_N
     days = days or _window_days()
     since = (datetime.utcnow() - timedelta(days=days)).isoformat()
-    rows = storage.get_history(limit=3000)
+    rows = storage.notifications_since(since)
     picked: list[dict] = []
     for row in rows:
         sent_at = row.get("sent_at") or ""
@@ -173,35 +174,45 @@ async def tick(context) -> None:
     if not is_enabled():
         return
     now = datetime.now(_TZ)
-    if not _due(now):
-        return
-    text = build_report()
+    raw = storage.get_setting("rank:pending")
+    pending = json.loads(raw) if raw else None
+    if not pending:
+        if not _due(now):
+            return
+        pending = {"at": now.isoformat(), "text": build_report(),
+                   "tg_done": False, "hook_done": False}
+        storage.set_setting("rank:pending", json.dumps(pending, ensure_ascii=False))
+
     tg_on = bot._telegram_enabled()
     hook_on = bot._webhook_enabled() and webhook.is_configured()
-    if not tg_on and not hook_on:
-        _mark_sent(now)
-        logger.info("溢价榜：推送通道均关闭，跳过")
-        return
-    ok = False
-    if tg_on:
-        ok = await bot._send_with_retry(
-            context.bot,
-            config.ALLOWED_USER_ID,
-            text,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
-    hook_ok = False
-    if hook_on:
+
+    def save() -> None:
+        storage.set_setting("rank:pending", json.dumps(pending, ensure_ascii=False))
+
+    if tg_on and not pending["tg_done"]:
         try:
-            hook_ok = await bot._forward_to_webhooks(build_report_plain())
+            pending["tg_done"] = bool(await bot._send_with_retry(
+                context.bot, config.ALLOWED_USER_ID, pending["text"],
+                parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+            ))
+        except Exception as exc:
+            logger.error("溢价榜 Telegram 推送失败: %s", exc)
+        save()
+    if hook_on and not pending["hook_done"]:
+        try:
+            plain = html.unescape(re.sub(r"</?b>", "", pending["text"]))
+            pending["hook_done"] = bool(await bot._forward_to_webhooks(plain))
         except Exception as exc:
             logger.error("溢价榜 webhook 转发失败: %s", exc)
-    if ok or hook_ok:
-        _mark_sent(now)
-        logger.info("溢价榜已推送（TG %s / Webhook %s）", ok, hook_ok)
+        save()
+
+    # 当前关闭的渠道不发送，也不阻塞已开启渠道的完成。
+    if (not tg_on or pending["tg_done"]) and (not hook_on or pending["hook_done"]):
+        _mark_sent(datetime.fromisoformat(pending["at"]))
+        storage.set_setting("rank:pending", "")
+        logger.info("溢价榜当前开启渠道均已完成")
     else:
-        logger.warning("溢价榜推送失败，下轮重试")
+        logger.warning("溢价榜部分渠道失败，下轮仅重试失败渠道")
 
 
 def describe() -> str:

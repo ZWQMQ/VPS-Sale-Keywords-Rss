@@ -27,6 +27,10 @@ _rss_fail_count: dict[str, int] = {}
 _alerted_sources: dict[str, int] = {}
 _push_retry: dict[str, int] = {}
 _poll_busy: bool = False
+_source_fetch_tasks: dict[str, asyncio.Task] = {}
+_delivery_task: Optional[asyncio.Task] = None
+_delivery_pending: dict[str, tuple] = {}
+_delivery_active: set[str] = set()
 _flood_until: float = 0.0
 _SHORT_FLOOD_MAX_RETRIES = 3
 _SHORT_FLOOD_MAX_WAIT = 30
@@ -359,9 +363,6 @@ async def _deliver_notification(context, post: dict, matched_keywords: list[str]
     if hook_on:
         hook_ok = await _forward_to_webhooks(_build_notification_plain(post, matched_keywords, ai_text))
     return ok or hook_ok
-
-
-_ai_notice_lock = asyncio.Lock()
 
 
 _ai_notice_lock = asyncio.Lock()
@@ -1014,7 +1015,7 @@ async def poll_rss(context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     _poll_busy = True
     try:
-        await _poll_once(context)
+        await _poll_once(context, background_delivery=True)
     finally:
         _poll_busy = False
         try:
@@ -1023,46 +1024,113 @@ async def poll_rss(context: ContextTypes.DEFAULT_TYPE) -> None:
             logger.error("维护任务失败: %s", exc)
 
 
-async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _fetch_source_entries(src: dict, keywords: list) -> list[dict]:
+    key = src["key"]
+    cats = {
+        monitor.canonical_category(kw["category"])
+        for kw in keywords if not kw["source"] or kw["source"] == key
+    }
+    locked = monitor.locked_category(src)
+    if locked:
+        cats = {locked}
+    need_global = not src.get("category_param") or (
+        not src.get("default_category") and (not cats or None in cats)
+    )
+    if need_global:
+        return await monitor.fetch_source(src)
+    slugs = {monitor.source_slug(key, cat) for cat in cats} - {None}
+    batches = await asyncio.gather(*(monitor.fetch_source(src, slug) for slug in sorted(slugs)))
+    return [entry for batch in batches for entry in batch]
+
+
+def _start_delivery_worker(context) -> None:
+    global _delivery_task
+    if _delivery_pending and (_delivery_task is None or _delivery_task.done()):
+        _delivery_task = context.application.create_task(_drain_deliveries(context))
+
+
+async def _drain_deliveries(context) -> None:
+    while _delivery_pending:
+        if storage.get_setting("paused") == "true":
+            return
+        items = list(_delivery_pending.values())
+        _delivery_pending.clear()
+        _delivery_active.update(item[0] for item in items)
+        try:
+            items = [item for item in items if not storage.is_seen(item[0])]
+            if items:
+                await _deliver_posts(context, items)
+            retry = [item for item in items if not storage.is_seen(item[0])]
+            for item in retry:
+                _delivery_pending.setdefault(item[0], item)
+            if retry:
+                return
+        except (Exception, asyncio.CancelledError) as exc:
+            # Retain undispatched entries even if they leave the next feed window.
+            for item in items:
+                if not storage.is_seen(item[0]):
+                    _delivery_pending.setdefault(item[0], item)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            logger.exception("推送任务异常，保留未发送帖子等待下一轮")
+            return
+        finally:
+            _delivery_active.clear()
+
+
+async def _poll_once(context: ContextTypes.DEFAULT_TYPE, *, background_delivery: bool = False) -> None:
     """轮询所有源，匹配关键词，AI 分析后推送。"""
     if storage.get_setting("paused") == "true":
         return
+    if background_delivery:
+        _start_delivery_worker(context)
     keywords = [kw for kw in storage.list_keywords() if kw["enabled"]]
     enabled_sources = [s for s in config.SOURCES if s.get("enabled")]
-    if not enabled_sources:
-        return
     # 无关键词时仍需拉取一次以建立基线，否则用户首次添加关键词会把历史帖子全部推送
-    if not keywords and storage.get_setting("initialized") == "true":
+    idle = not keywords and storage.get_setting("initialized") == "true"
+    if background_delivery:
+        live_keys = {src["key"] for src in enabled_sources} if not idle else set()
+        retired = []
+        for key, task in list(_source_fetch_tasks.items()):
+            if key not in live_keys:
+                task.cancel()
+                retired.append(task)
+                del _source_fetch_tasks[key]
+        if retired:
+            await asyncio.gather(*retired, return_exceptions=True)
+    if not enabled_sources or idle:
         return
 
     entries: dict[str, dict] = {}
-    for src in enabled_sources:
+    if background_delivery:
+        for src in enabled_sources:
+            key = src["key"]
+            if key not in _source_fetch_tasks:
+                _source_fetch_tasks[key] = asyncio.create_task(_fetch_source_entries(src, keywords))
+        # Fast sources may finish now; slow requests are collected by the next tick.
+        await asyncio.wait(list(_source_fetch_tasks.values()), timeout=0.05)
+        results = []
+        for src in enabled_sources:
+            key = src["key"]
+            task = _source_fetch_tasks[key]
+            if task.done():
+                del _source_fetch_tasks[key]
+                try:
+                    results.append((src, task.result()))
+                except Exception as exc:
+                    results.append((src, exc))
+    else:
+        fetched_results = await asyncio.gather(
+            *(_fetch_source_entries(src, keywords) for src in enabled_sources),
+            return_exceptions=True,
+        )
+        results = list(zip(enabled_sources, fetched_results))
+    for src, result in results:
         key = src["key"]
-        cats: set = set()
-        for kw in keywords:
-            if kw["source"] and kw["source"] != key:
-                continue
-            cats.add(monitor.canonical_category(kw["category"]))
-        # 源级默认版块：关键词未限制版块时，回退到源的 default_category
-        # 硬锁定：源一旦声明 default_category，就不再受关键词版块影响
-        locked = monitor.locked_category(src)
-        if locked:
-            cats = {locked}
         try:
-            # 有 default_category 时强制按版块拉取；否则 cats 为空才回退全局源
-            need_global = not src.get("category_param") or (
-                not src.get("default_category") and (not cats or None in cats)
-            )
-            fetched: list[dict] = []
-            if need_global:
-                fetched = await monitor.fetch_source(src)
-            else:
-                for cat in cats:
-                    slug = monitor.source_slug(key, cat)
-                    if not slug:
-                        continue
-                    fetched.extend(await monitor.fetch_source(src, slug))
-
+            if isinstance(result, BaseException):
+                raise result
+            fetched = result
             if fetched:
                 storage.upsert_feed_items([
                     {
@@ -1082,6 +1150,7 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
                 if fetched:
                     storage.mark_many_seen([f"{key}:{e['post_id']}" for e in fetched])
                     storage.set_setting("baseline:" + key, "true")
+                    storage.set_setting("initialized", "true")
                     logger.info("[%s] 首次接入 — 建立基线 %d 条", key, len(fetched))
                 # 基线轮的条目一律不推送
             else:
@@ -1092,7 +1161,7 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
                 await _send_source_recovery(context, src, prev_count)
             _rss_fail_count[key] = 0
         except Exception as exc:
-            logger.error("[%s] 拉取失败: %s", key, exc)
+            logger.error("[%s] 拉取失败: %s: %s", key, type(exc).__name__, exc)
             _rss_fail_count[key] = _rss_fail_count.get(key, 0) + 1
             fc = _rss_fail_count[key]
             if fc >= config.RSS_FAIL_ALERT_THRESHOLD and key not in _alerted_sources:
@@ -1100,6 +1169,8 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
                 await _send_source_alert(context, src, fc)
 
     if not entries:
+        if background_delivery:
+            _start_delivery_worker(context)
         return
 
     if storage.get_setting("initialized") != "true":
@@ -1123,7 +1194,7 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
     matched_posts: list = []
     new_count = 0
     for post_key, post in sorted(entries.items()):
-        if storage.is_seen(post_key):
+        if storage.is_seen(post_key) or (background_delivery and (post_key in _delivery_pending or post_key in _delivery_active)):
             continue
         new_count += 1
         blocked_by = monitor.is_blacklisted(post, blacklist)
@@ -1161,6 +1232,15 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     logger.info("轮询 — 推送 %d 条", len(matched_posts))
 
+    if background_delivery:
+        for item in matched_posts:
+            _delivery_pending[item[0]] = item
+        _start_delivery_worker(context)
+    else:
+        await _deliver_posts(context, matched_posts)
+
+
+async def _deliver_posts(context, matched_posts: list) -> None:
     cap = config.MAX_NOTIFICATIONS_PER_POLL
     to_send = matched_posts[:cap]
     overflow = matched_posts[cap:]
@@ -1235,12 +1315,16 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE) -> None:
         if buf:
             chunks.append((buf, chunk_posts))
         for chunk, items in chunks:
-            tg_ok = await _send_with_retry(
-                context.bot, config.ALLOWED_USER_ID, chunk,
-                parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-            )
-            hook_ok = await _forward_to_webhooks(html.unescape(chunk))
-            delivered = tg_ok or hook_ok
+            tg_on = _telegram_enabled()
+            hook_on = _webhook_enabled() and webhook.is_configured()
+            tg_ok = False
+            if tg_on:
+                tg_ok = await _send_with_retry(
+                    context.bot, config.ALLOWED_USER_ID, chunk,
+                    parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                )
+            hook_ok = await _forward_to_webhooks(html.unescape(chunk)) if hook_on else False
+            delivered = tg_ok or hook_ok or (not tg_on and not hook_on)
             if not delivered:
                 logger.error("汇总分段推送失败，%d 条未送达", len(items))
             for post_key, post, kws in items:
