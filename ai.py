@@ -111,7 +111,8 @@ def _layout_market(text: str) -> str:
     if _MARKET_MARK not in text:
         return text
     idx = text.find(_MARKET_MARK)
-    head = text[: idx + len(_MARKET_MARK)]
+    overview = text[:idx].rstrip()
+    head = (overview + "\n\n" if overview else "") + _MARKET_MARK
     body = text[idx + len(_MARKET_MARK) :]
     items: list[str] = []
     for raw in body.splitlines():
