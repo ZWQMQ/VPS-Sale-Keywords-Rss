@@ -468,7 +468,7 @@ def _fix_expiry_rollover(content: str, post: Optional[dict] = None) -> str:
 
 _TITLE_PRICE_RE = re.compile(r"^\s*(?:[【\[（(]\s*(?:出|出售|卖|售)\s*[】\]）)]\s*)?(\d{2,6})(?!\d)")
 _SALE_PRICE_RE = re.compile(
-    r"(?:出售价|售价|价格)[:：]\s*(?:[$€£¥￥]\s*)?\d[\d,]*(?:\.\d+)?"
+    r"(?<![\w\u4e00-\u9fff])(?:出售价|售价|价格)[:：]\s*(?:[$€£¥￥]\s*)?\d[\d,]*(?:\.\d+)?"
     r"(?:\s*(?:美元|美金|欧元|日元|USD|EUR|JPY|CNY|RMB|元|刀|欧|[rR]))?"
     r"(?:\s*/\s*(?:年|月|季|天|[ymd]))?"
     r"(?:\s*[（(][^（）()\n]*[）)])?", re.IGNORECASE,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import logging
 import re
@@ -141,6 +142,67 @@ async def _forward_to_webhooks(text: str) -> bool:
     except Exception as exc:
         logger.error("Webhook 转发异常（已忽略）: %s", exc)
         return False
+
+
+def _webhook_target_id(hook: dict) -> str:
+    """端点身份用哈希：库里不落 URL 或密钥。"""
+    raw = ((hook.get("name") or "webhook") + chr(10) + (hook.get("url") or "")).encode("utf-8")
+    return "hook:" + hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _webhook_targets() -> dict[str, dict]:
+    hooks = config._unique_webhook_names(getattr(config, "WEBHOOKS", []))
+    return {_webhook_target_id(hook): hook for hook in hooks}
+
+
+def _active_targets() -> list[str]:
+    """当前开启的推送目标：telegram 加每个 webhook 端点（端点级独立记账）。"""
+    targets = []
+    if _telegram_enabled():
+        targets.append("telegram")
+    if _webhook_enabled() and webhook.is_configured():
+        targets.extend(sorted(_webhook_targets()))
+    return targets
+
+
+async def _send_to_target(context, target: str, html_text: str, plain_text: str) -> bool:
+    """只发一个目标，失败不抛给上层。"""
+    if target == "telegram":
+        if not _telegram_enabled():
+            return True
+        return await _send_with_retry(
+            context.bot, config.ALLOWED_USER_ID, html_text,
+            parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+        )
+    if not _webhook_enabled():
+        return True
+    hook = _webhook_targets().get(target)
+    if hook is None:
+        # 端点已从配置删除：视为不必再送，避免永远卡在队列里
+        return True
+    result = await webhook.send_all(plain_text, hooks=[hook])
+    return any(result.values())
+
+
+async def _deliver_message(context, message_key: str,
+                           html_text: str, plain_text: str) -> tuple[bool, list[str]]:
+    """冻结正文与目标集合，逐目标记账；返回（是否全部送达，仍未送达的目标）。"""
+    targets = _active_targets()
+    if not targets:
+        return True, []
+    msg = storage.ensure_push_message(message_key, html_text, plain_text, targets)
+    if not msg:
+        return False, list(targets)
+    for target in [t for t in msg["targets"] if t not in msg["done"]]:
+        try:
+            ok = await _send_to_target(context, target, html_text, plain_text)
+        except Exception as exc:  # 单个目标异常不能拖垮其它目标
+            logger.error("推送目标 %s 异常: %s", target, exc)
+            ok = False
+        if ok:
+            msg = storage.mark_push_target(message_key, target) or msg
+    remaining = [t for t in msg["targets"] if t not in msg["done"]]
+    return not remaining, remaining
 
 
 async def _send_with_retry(bot, chat_id: int, text: str, max_retries: int = 3, **kwargs) -> bool:
@@ -346,23 +408,26 @@ async def _analyze_post(post: dict) -> tuple[dict, Optional[str]]:
     return post, ai_text
 
 
-async def _deliver_notification(context, post: dict, matched_keywords: list[str], ai_text: Optional[str]) -> bool:
-    tg_on = _telegram_enabled()
-    hook_on = _webhook_enabled() and webhook.is_configured()
-    if not tg_on and not hook_on:
+def _post_message_key(post_key: Optional[str], post: dict) -> str:
+    return "post:" + (post_key or f"{post.get('source')}:{post.get('post_id')}")
+
+
+async def _deliver_notification(context, post: dict, matched_keywords: list[str],
+                                ai_text: Optional[str],
+                                post_key: Optional[str] = None) -> tuple[bool, list[str]]:
+    """返回（是否所有渠道都送达，仍未送达的目标）；不再用「任一成功」判断整帖成功。"""
+    if not _active_targets():
         logger.info("推送通道均已关闭，跳过: %s", post["title"][:40])
-        return True
-    ok = False
-    if tg_on:
-        msg = _build_notification(post, matched_keywords, ai_text)
-        ok = await _send_with_retry(
-            context.bot, config.ALLOWED_USER_ID, msg,
-            parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-        )
-    hook_ok = False
-    if hook_on:
-        hook_ok = await _forward_to_webhooks(_build_notification_plain(post, matched_keywords, ai_text))
-    return ok or hook_ok
+        return True, []
+    key = _post_message_key(post_key, post)
+    complete, remaining = await _deliver_message(
+        context, key,
+        _build_notification(post, matched_keywords, ai_text),
+        _build_notification_plain(post, matched_keywords, ai_text),
+    )
+    if complete:
+        storage.delete_push_message(key)
+    return complete, remaining
 
 
 _ai_notice_lock = asyncio.Lock()
@@ -406,23 +471,21 @@ async def ai_recovery_check(context) -> None:
     await ai_switch_notifications(context)
 
 
-async def _deliver_ai_notification(context, post: dict, ai_text: str) -> bool:
-    tg_on = _telegram_enabled()
-    hook_on = _webhook_enabled() and webhook.is_configured()
-    if not tg_on and not hook_on:
+async def _deliver_ai_notification(context, post: dict, ai_text: str,
+                                   post_key: Optional[str] = None) -> tuple[bool, list[str]]:
+    """AI 追加消息单独记账：正文留在库里，失败可跨轮次补发。"""
+    if not _active_targets():
         logger.info("推送通道均已关闭，跳过 AI 分析推送: %s", post["title"][:40])
-        return True
-    ok = False
-    if tg_on:
-        msg = _build_ai_notification(post, ai_text)
-        ok = await _send_with_retry(
-            context.bot, config.ALLOWED_USER_ID, msg,
-            parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-        )
-    hook_ok = False
-    if hook_on:
-        hook_ok = await _forward_to_webhooks(_build_ai_notification_plain(post, ai_text))
-    return ok or hook_ok
+        return True, []
+    key = "ai:" + (post_key or f"{post.get('source')}:{post.get('post_id')}")
+    complete, remaining = await _deliver_message(
+        context, key,
+        _build_ai_notification(post, ai_text),
+        _build_ai_notification_plain(post, ai_text),
+    )
+    if complete:
+        storage.delete_push_message(key)
+    return complete, remaining
 
 
 def _record_delivery(
@@ -431,11 +494,14 @@ def _record_delivery(
     kws: list[str],
     delivered: bool,
     ai_used: bool,
+    keep_queued: bool = False,
 ) -> None:
     status = "sent" if delivered else "failed"
     if delivered:
         storage.mark_seen(post_key)
         _push_retry.pop(post_key, None)
+        if not keep_queued:
+            storage.remove_delivery(post_key)
     elif _flood_active():
         # 限流期间不算推送失败：本轮不累计次数，避免帖子被“重试到放弃”而丢失
         logger.warning("Telegram 限流中，本轮暂缓推送: %s", post["title"][:40])
@@ -444,6 +510,7 @@ def _record_delivery(
         _push_retry[post_key] = tries
         if tries >= config.PUSH_MAX_RETRIES:
             storage.mark_seen(post_key)
+            storage.remove_delivery(post_key)
             _push_retry.pop(post_key, None)
             logger.error("推送连续失败 %d 次，放弃: %s", tries, post["title"][:40])
         else:
@@ -1022,6 +1089,10 @@ async def poll_rss(context: ContextTypes.DEFAULT_TYPE) -> None:
             _run_maintenance()
         except Exception as exc:
             logger.error("维护任务失败: %s", exc)
+        try:
+            await _resume_deliveries(context)
+        except Exception as exc:
+            logger.error("补发任务失败: %s", exc)
 
 
 async def _fetch_source_entries(src: dict, keywords: list) -> list[dict]:
@@ -1076,6 +1147,43 @@ async def _drain_deliveries(context) -> None:
             return
         finally:
             _delivery_active.clear()
+
+
+async def _resume_deliveries(context) -> None:
+    """补发：先按端点补齐半途失败的消息，再处理还没发完的帖子。"""
+    if _poll_busy:
+        return
+    for msg in storage.pending_push_messages(time.time()):
+        key = msg["message_key"]
+        for target in [t for t in msg["targets"] if t not in msg["done"]]:
+            try:
+                ok = await _send_to_target(context, target, msg["html_text"], msg["plain_text"])
+            except Exception as exc:
+                logger.error("补发目标 %s 异常: %s", target, exc)
+                ok = False
+            if not ok:
+                break
+            storage.mark_push_target(key, target)
+        fresh = storage.get_push_message(key)
+        if fresh and all(t in fresh["done"] for t in fresh["targets"]):
+            if key.startswith("ai:"):
+                storage.mark_notifications_ai(key[3:])
+                storage.remove_delivery(key[3:])
+                logger.info("AI 补发成功: %s", key[3:])
+            storage.delete_push_message(key)
+        else:
+            storage.defer_push_message(key, time.time() + _notice_delay(1))
+            logger.warning("补发仍未全部送达: %s", key)
+
+    if _delivery_pending:
+        return
+    remaining = storage.pending_deliveries()
+    if not remaining:
+        return
+    for item in remaining:
+        _delivery_pending[item["post_key"]] = (item["post_key"], item["post"], item["keywords"])
+    logger.info("从持久队列补投 %d 条", len(remaining))
+    _start_delivery_worker(context)
 
 
 async def _poll_once(context: ContextTypes.DEFAULT_TYPE, *, background_delivery: bool = False) -> None:
@@ -1193,7 +1301,11 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE, *, background_delivery:
     blacklist = [b for b in storage.list_blacklist() if b["enabled"]]
     matched_posts: list = []
     new_count = 0
+    queued = {item["post_key"] for item in storage.pending_deliveries()}
     for post_key, post in sorted(entries.items()):
+        if post_key in queued:
+            # 上一轮没发全，交给补发任务，避免重复入队
+            continue
         if storage.is_seen(post_key) or (background_delivery and (post_key in _delivery_pending or post_key in _delivery_active)):
             continue
         new_count += 1
@@ -1234,6 +1346,8 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE, *, background_delivery:
 
     if background_delivery:
         for item in matched_posts:
+            # 先落库再发：崩在发送中途也能在重启后补
+            storage.enqueue_delivery(item[0], item[1], item[2])
             _delivery_pending[item[0]] = item
         _start_delivery_worker(context)
     else:
@@ -1251,15 +1365,20 @@ async def _deliver_posts(context, matched_posts: list) -> None:
         # 原帖先 mark_seen，即使 AI 阶段异常/重启也不会重复推送。
         pending: list[tuple] = []
         for post_key, post, kws in to_send:
-            delivered = await _deliver_notification(context, post, kws, None)
+            delivered, remaining = await _deliver_notification(
+                context, post, kws, None, post_key=post_key)
             if delivered:
                 sent += 1
-            _record_delivery(post_key, post, kws, delivered, False)
+            else:
+                logger.warning("原帖仅部分渠道送达，保留队列等下轮补发: %s（未送达 %s）",
+                               post["title"][:40], ",".join(remaining))
+            _record_delivery(post_key, post, kws, delivered, False, keep_queued=True)
             pending.append((post_key, post, kws, delivered))
             await asyncio.sleep(0.3)
 
         for post_key, post, kws, delivered in pending:
             if not delivered:
+                # 原帖还没发全：留在队列里等下一轮只补失败渠道，AI 阶段等发全再做
                 continue
             try:
                 post, ai_text = await _analyze_post(post)
@@ -1267,16 +1386,24 @@ async def _deliver_posts(context, matched_posts: list) -> None:
                 # 原帖已推送；失败原因单独推送，不记录为分析成功。
                 reason = str(exc) if isinstance(exc, ai.AIAnalysisError) else "分析准备或内部处理失败，请查看服务日志"
                 logger.error("AI 分析失败（原帖已推送）: %s", reason)
-                await _deliver_ai_notification(context, post, f"❌ AI 分析失败：{reason}")
+                await _deliver_ai_notification(
+                    context, post, f"❌ AI 分析失败：{reason}", post_key=post_key)
+                storage.remove_delivery(post_key)
                 continue
             if not ai_text:
                 logger.warning("[AI] 未生成分析，仅保留原帖推送: %s", post["title"][:40])
+                storage.remove_delivery(post_key)
                 continue
-            ai_delivered = await _deliver_ai_notification(context, post, ai_text)
-            if ai_delivered:
+            ai_complete, ai_remaining = await _deliver_ai_notification(
+                context, post, ai_text, post_key=post_key)
+            if ai_complete:
                 storage.mark_notifications_ai(post_key)
+                storage.remove_delivery(post_key)
             else:
-                logger.warning("AI 分析生成但分开推送失败: %s", post["title"][:40])
+                # AI 正文已冻结在库里，交给补发任务，不会因为帖子离开 window 而丢
+                storage.defer_push_message("ai:" + post_key, time.time() + _notice_delay(1))
+                logger.warning("AI 分析生成但分开推送失败，已入队补发: %s（未送达 %s）",
+                               post["title"][:40], ",".join(ai_remaining))
     else:
         for post_key, post, kws in to_send:
             ai_text = None
@@ -1289,7 +1416,8 @@ async def _deliver_posts(context, matched_posts: list) -> None:
                     reason = str(exc) if isinstance(exc, ai.AIAnalysisError) else "分析准备或内部处理失败，请查看服务日志"
                     logger.error("AI 分析失败: %s", reason)
                     ai_text = f"❌ AI 分析失败：{reason}"
-            delivered = await _deliver_notification(context, post, kws, ai_text)
+            delivered, remaining = await _deliver_notification(
+                context, post, kws, ai_text, post_key=post_key)
             if delivered:
                 sent += 1
             _record_delivery(post_key, post, kws, delivered, ai_succeeded)
@@ -1315,18 +1443,18 @@ async def _deliver_posts(context, matched_posts: list) -> None:
         if buf:
             chunks.append((buf, chunk_posts))
         for chunk, items in chunks:
-            tg_on = _telegram_enabled()
-            hook_on = _webhook_enabled() and webhook.is_configured()
-            tg_ok = False
-            if tg_on:
-                tg_ok = await _send_with_retry(
-                    context.bot, config.ALLOWED_USER_ID, chunk,
-                    parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-                )
-            hook_ok = await _forward_to_webhooks(html.unescape(chunk)) if hook_on else False
-            delivered = tg_ok or hook_ok or (not tg_on and not hook_on)
+            targets = _active_targets()
+            ok_targets = []
+            for target in targets:
+                try:
+                    if await _send_to_target(context, target, chunk, html.unescape(chunk)):
+                        ok_targets.append(target)
+                except Exception as exc:
+                    logger.error("汇总分段推送目标 %s 异常: %s", target, exc)
+            delivered = bool(targets) and len(ok_targets) == len(targets)
             if not delivered:
-                logger.error("汇总分段推送失败，%d 条未送达", len(items))
+                missing = [t for t in targets if t not in ok_targets]
+                logger.error("汇总分段推送未全部送达，%d 条（缺 %s）", len(items), ",".join(missing))
             for post_key, post, kws in items:
                 _record_delivery(post_key, post, kws, delivered, False)
 

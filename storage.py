@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -691,3 +692,167 @@ def record_ai_switch_failure(event_id: int, channel: str, attempts: int, next_at
             f"UPDATE ai_switch_outbox SET {channel}_attempts=?, {channel}_next_at=? WHERE id=?",
             (attempts, next_at, event_id),
         )
+
+
+# ── 推送队列（跨重启保留待发送状态） ─────────────────────
+def _ensure_push_tables(conn) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS delivery_queue (
+            post_key   TEXT PRIMARY KEY,
+            post       TEXT NOT NULL,
+            keywords   TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS push_messages (
+            message_key TEXT PRIMARY KEY,
+            html_text   TEXT NOT NULL,
+            plain_text  TEXT NOT NULL,
+            targets     TEXT NOT NULL,
+            done        TEXT NOT NULL DEFAULT '[]',
+            attempts    INTEGER NOT NULL DEFAULT 0,
+            next_at     REAL NOT NULL DEFAULT 0,
+            created_at  TEXT NOT NULL
+        );
+        """
+    )
+
+
+def enqueue_delivery(post_key: str, post: dict, keywords: list[str]) -> None:
+    """命中后先落库：进程重启也还能补推。"""
+    with _conn() as conn:
+        _ensure_push_tables(conn)
+        conn.execute(
+            "INSERT OR IGNORE INTO delivery_queue (post_key, post, keywords, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            (post_key, json.dumps(post, ensure_ascii=False),
+             json.dumps(list(keywords), ensure_ascii=False), datetime.utcnow().isoformat()),
+        )
+
+
+def pending_deliveries() -> list[dict]:
+    """所有还没推送成功的帖子（按入队顺序）。"""
+    with _conn() as conn:
+        _ensure_push_tables(conn)
+        rows = conn.execute(
+            "SELECT post_key, post, keywords FROM delivery_queue ORDER BY created_at"
+        ).fetchall()
+    out = []
+    for row in rows:
+        try:
+            post = json.loads(row["post"] or "{}")
+            kws = json.loads(row["keywords"] or "[]")
+        except ValueError:
+            continue
+        if isinstance(post, dict):
+            out.append({"post_key": row["post_key"], "post": post,
+                        "keywords": [k for k in kws if isinstance(k, str)]})
+    return out
+
+
+def remove_delivery(post_key: str) -> None:
+    """全部渠道送达后才删；未送达的留在库里等下一轮。"""
+    with _conn() as conn:
+        _ensure_push_tables(conn)
+        conn.execute("DELETE FROM delivery_queue WHERE post_key = ?", (post_key,))
+
+
+def _decode_push(row) -> dict:
+    try:
+        targets = json.loads(row["targets"] or "[]")
+        done = json.loads(row["done"] or "[]")
+    except ValueError:
+        targets, done = [], []
+    return {
+        "message_key": row["message_key"],
+        "html_text": row["html_text"],
+        "plain_text": row["plain_text"],
+        "targets": [t for t in targets if isinstance(t, str)],
+        "done": [t for t in done if isinstance(t, str)],
+        "attempts": int(row["attempts"] or 0),
+        "next_at": float(row["next_at"] or 0),
+    }
+
+
+def ensure_push_message(message_key: str, html_text: str, plain_text: str,
+                        targets: list[str]) -> dict:
+    """冻结一条消息的正文与目标集合；已存在时不覆盖，保证重试内容一致。"""
+    with _conn() as conn:
+        _ensure_push_tables(conn)
+        conn.execute(
+            "INSERT OR IGNORE INTO push_messages"
+            " (message_key, html_text, plain_text, targets, created_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (message_key, html_text, plain_text,
+             json.dumps([t for t in targets if t], ensure_ascii=False),
+             datetime.utcnow().isoformat()),
+        )
+        row = conn.execute(
+            "SELECT * FROM push_messages WHERE message_key = ?", (message_key,)
+        ).fetchone()
+    return _decode_push(row)
+
+
+def get_push_message(message_key: str) -> Optional[dict]:
+    with _conn() as conn:
+        _ensure_push_tables(conn)
+        row = conn.execute(
+            "SELECT * FROM push_messages WHERE message_key = ?", (message_key,)
+        ).fetchone()
+    return _decode_push(row) if row else None
+
+
+def pending_push_messages(now: Optional[float] = None) -> list[dict]:
+    """还没在全部目标上送达、且已过退避时间的消息。"""
+    with _conn() as conn:
+        _ensure_push_tables(conn)
+        rows = conn.execute("SELECT * FROM push_messages ORDER BY created_at").fetchall()
+    out = []
+    for row in rows:
+        msg = _decode_push(row)
+        if all(t in msg["done"] for t in msg["targets"]):
+            continue
+        if now is not None and msg["next_at"] > now:
+            continue
+        out.append(msg)
+    return out
+
+
+def mark_push_target(message_key: str, target: str) -> dict:
+    """单个渠道/端点送达后立即记账，重启后不会重复发送。"""
+    with _conn() as conn:
+        _ensure_push_tables(conn)
+        row = conn.execute(
+            "SELECT * FROM push_messages WHERE message_key = ?", (message_key,)
+        ).fetchone()
+        if row is None:
+            return {}
+        msg = _decode_push(row)
+        done = msg["done"]
+        if target not in done:
+            done.append(target)
+        conn.execute(
+            "UPDATE push_messages SET done = ? WHERE message_key = ?",
+            (json.dumps(done, ensure_ascii=False), message_key),
+        )
+        row = conn.execute(
+            "SELECT * FROM push_messages WHERE message_key = ?", (message_key,)
+        ).fetchone()
+    return _decode_push(row)
+
+
+def defer_push_message(message_key: str, next_at: float) -> None:
+    """本轮没发全：累计尝试次数并设定退避时间。"""
+    with _conn() as conn:
+        _ensure_push_tables(conn)
+        conn.execute(
+            "UPDATE push_messages SET attempts = attempts + 1, next_at = ?"
+            " WHERE message_key = ?",
+            (next_at, message_key),
+        )
+
+
+def delete_push_message(message_key: str) -> None:
+    with _conn() as conn:
+        _ensure_push_tables(conn)
+        conn.execute("DELETE FROM push_messages WHERE message_key = ?", (message_key,))

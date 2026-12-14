@@ -113,7 +113,7 @@ async def _post_one(
     return False
 
 
-async def send_all(text: str) -> dict[str, bool]:
+async def send_all(text: str, *, hooks: Optional[list[dict]] = None) -> dict[str, bool]:
     """
     Fan the given plain-text notification out to every configured webhook,
     concurrently.
@@ -121,7 +121,7 @@ async def send_all(text: str) -> dict[str, bool]:
     Returns {webhook_name: success}. Never raises — a total failure to even
     start the session is logged and reported as all-False.
     """
-    hooks = config._unique_webhook_names(getattr(config, "WEBHOOKS", []))
+    hooks = config._unique_webhook_names(getattr(config, "WEBHOOKS", []) if hooks is None else hooks)
     if not hooks:
         return {}
 
