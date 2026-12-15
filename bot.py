@@ -32,6 +32,7 @@ _source_fetch_tasks: dict[str, asyncio.Task] = {}
 _delivery_task: Optional[asyncio.Task] = None
 _delivery_pending: dict[str, tuple] = {}
 _delivery_active: set[str] = set()
+_resume_busy: bool = False
 _flood_until: float = 0.0
 _SHORT_FLOOD_MAX_RETRIES = 3
 _SHORT_FLOOD_MAX_WAIT = 30
@@ -511,6 +512,8 @@ def _record_delivery(
         if tries >= config.PUSH_MAX_RETRIES:
             storage.mark_seen(post_key)
             storage.remove_delivery(post_key)
+            # 放弃后连未完成的消息记录一起删掉，否则补发任务会无限重试
+            storage.delete_push_message(_post_message_key(post_key, post))
             _push_retry.pop(post_key, None)
             logger.error("推送连续失败 %d 次，放弃: %s", tries, post["title"][:40])
         else:
@@ -1151,10 +1154,31 @@ async def _drain_deliveries(context) -> None:
 
 async def _resume_deliveries(context) -> None:
     """补发：先按端点补齐半途失败的消息，再处理还没发完的帖子。"""
-    if _poll_busy:
+    global _resume_busy
+    if _poll_busy or _resume_busy or _delivery_pending or _delivery_active:
         return
+    _resume_busy = True
+    try:
+        await _resume_pass(context)
+    finally:
+        _resume_busy = False
+
+
+async def _resume_pass(context) -> None:
+    max_attempts = max(8, int(config.PUSH_MAX_RETRIES) * 3)
     for msg in storage.pending_push_messages(time.time()):
         key = msg["message_key"]
+        if msg["attempts"] >= max_attempts:
+            if key.startswith("ai:"):
+                storage.remove_delivery(key[3:])
+                logger.error("AI 补发超过上限 %d 次，放弃: %s", max_attempts, key[3:])
+            else:
+                post_key = key[5:] if key.startswith("post:") else key
+                storage.mark_seen(post_key)
+                storage.remove_delivery(post_key)
+                logger.error("推送补发超过上限 %d 次，放弃: %s", max_attempts, post_key)
+            storage.delete_push_message(key)
+            continue
         for target in [t for t in msg["targets"] if t not in msg["done"]]:
             try:
                 ok = await _send_to_target(context, target, msg["html_text"], msg["plain_text"])
@@ -1169,10 +1193,12 @@ async def _resume_deliveries(context) -> None:
             if key.startswith("ai:"):
                 storage.mark_notifications_ai(key[3:])
                 storage.remove_delivery(key[3:])
+                storage.delete_push_message(key)
                 logger.info("AI 补发成功: %s", key[3:])
-            storage.delete_push_message(key)
+            # post: 消息已全部送达时保留记录，交给投递 worker 做收尾
+            # （标记已见 / 继续 AI 阶段）；这里删记录会让队列把整帖重发一遍
         else:
-            storage.defer_push_message(key, time.time() + _notice_delay(1))
+            storage.defer_push_message(key, time.time() + _notice_delay(msg["attempts"] + 1))
             logger.warning("补发仍未全部送达: %s", key)
 
     if _delivery_pending:
@@ -1401,7 +1427,10 @@ async def _deliver_posts(context, matched_posts: list) -> None:
                 storage.remove_delivery(post_key)
             else:
                 # AI 正文已冻结在库里，交给补发任务，不会因为帖子离开 window 而丢
-                storage.defer_push_message("ai:" + post_key, time.time() + _notice_delay(1))
+                ai_msg = storage.get_push_message("ai:" + post_key) or {}
+                storage.defer_push_message(
+                    "ai:" + post_key,
+                    time.time() + _notice_delay(int(ai_msg.get("attempts", 0)) + 1))
                 logger.warning("AI 分析生成但分开推送失败，已入队补发: %s（未送达 %s）",
                                post["title"][:40], ",".join(ai_remaining))
     else:
