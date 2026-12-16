@@ -197,7 +197,7 @@ AI_COMBINE_PUSH: bool = _bool("AI_COMBINE_PUSH", True)
 AI_WEB_SEARCH: bool = _bool("AI_WEB_SEARCH", True)
 # 分析前是否抓取 NodeLoc 原帖正文（RSS 摘要只有约 220 字）
 AI_FETCH_FULLTEXT: bool = _bool("AI_FETCH_FULLTEXT", True)
-# AI 分析正文最多保留多少字符；企微 webhook 有 2048 字节硬上限
+# AI 分析正文最多保留多少字符（企微 markdown webhook 上限 4096 字节）
 # 企微按字节限长：中文字符占 3 字节，URL 只占 1:1，按字节控更准
 AI_MAX_BYTES: int = int(os.getenv("AI_MAX_BYTES", "1250"))
 # 抓取到的正文最多取多少字符送入 AI（0=不限制）

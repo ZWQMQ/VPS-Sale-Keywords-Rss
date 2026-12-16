@@ -107,7 +107,7 @@ docker logs -f rsshub
 | `AI_MODEL` | `deepseek-chat` | 模型名，如 `gpt-4o-mini` |
 | `AI_MAX_TOKENS` | 900 | 输出上限；`.env.example` 示例 8000，推理型模型给少了会空输出 |
 | `AI_WEB_SEARCH` | true | 是否让模型联网搜索 |
-| `AI_MAX_BYTES` | 1250 | AI 正文上限（企业微信 2048 字节约束） |
+| `AI_MAX_BYTES` | 1250 | AI 正文上限（企业微信 text 2048 字节约束；webhook 现发 markdown 上限 4096 字节） |
 | `AI_COMBINE_PUSH` | true | AI 是否与原帖合并推送；`false` = 先推原帖，再单独推 AI |
 | `MAX_NOTIFICATIONS_PER_POLL` | 10 | 单轮最多推几条，超出走汇总 |
 | `SEEN_KEEP_DAYS` | 180 | 已见记录保留天数，需大于源 feed 窗口 |
