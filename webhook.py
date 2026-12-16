@@ -4,7 +4,7 @@ Webhook fan-out: mirror the notifications Telegram receives to extra webhooks.
 Supported payload styles
 ------------------------
   wecom   (企业微信 群机器人):
-      {"msgtype": "markdown", "markdown": {"content": "..."}}
+      {"msgtype": "markdown_v2", "markdown_v2": {"content": "..."}}
   generic (默认，大多数自建 webhook / n8n / Slack 兼容端点):
       {"text": "..."}
 
@@ -28,7 +28,7 @@ import config
 
 logger = logging.getLogger(__name__)
 
-# 企业微信 markdown 消息体上限 4096 字节，留出安全余量
+# 企业微信 markdown_v2 消息体上限 4096 字节，留出安全余量
 _WECOM_MAX_BYTES = 4000
 
 # 单次请求超时（秒）与重试次数
@@ -50,8 +50,8 @@ def build_payload(webhook: dict, text: str) -> dict:
     """Build the JSON body for a webhook according to its type."""
     if webhook.get("type") == "wecom":
         return {
-            "msgtype": "markdown",
-            "markdown": {"content": _truncate_bytes(text, _WECOM_MAX_BYTES)},
+            "msgtype": "markdown_v2",
+            "markdown_v2": {"content": _truncate_bytes(text, _WECOM_MAX_BYTES)},
         }
     return {"text": text}
 
@@ -116,7 +116,7 @@ async def _post_one(
 async def send_all(text: str, *, hooks: Optional[list[dict]] = None) -> dict[str, bool]:
     """
     Fan the given notification text out to every configured webhook,
-    concurrently (WeCom receives Markdown, generic hooks receive plain text).
+    concurrently (WeCom receives Markdown V2, generic hooks receive plain text).
 
     Returns {webhook_name: success}. Never raises — a total failure to even
     start the session is logged and reported as all-False.
