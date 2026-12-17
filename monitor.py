@@ -265,11 +265,39 @@ _TOPIC_CONTENT_CACHE: dict[str, tuple[float, str]] = {}
 _TOPIC_CONTENT_CACHE_TTL = 300
 
 
+def _html_tables_to_markdown(text: str) -> str:
+    """把 HTML <table> 转成 Markdown 表格，避免表格内容被拆成一格一行。"""
+    def repl(match):
+        rows = []
+        for tr in re.findall(r"(?is)<tr\b[^>]*>(.*?)</tr>", match.group(0)):
+            cells = re.findall(r"(?is)<t[hd]\b[^>]*>(.*?)</t[hd]>", tr)
+            if not cells:
+                continue
+            row = []
+            for cell in cells:
+                cell = re.sub(r"(?is)<br\s*/?>", " ", cell)
+                cell = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", cell)
+                cell = re.sub(r"<[^>]+>", "", cell)
+                cell = html.unescape(cell)
+                cell = re.sub(r"\s+", " ", cell).strip().replace("|", "\\|")
+                row.append(cell)
+            rows.append(row)
+        if not rows:
+            return ""
+        width = max(len(r) for r in rows)
+        rows = [r + [""] * (width - len(r)) for r in rows]
+        lines = ["| " + " | ".join(rows[0]) + " |", "| " + " | ".join(["---"] * width) + " |"]
+        lines += ["| " + " | ".join(r) + " |" for r in rows[1:]]
+        return "\n" + "\n".join(lines) + "\n"
+    return re.sub(r"(?is)<table\b[^>]*>.*?</table>", repl, text)
+
+
 def _extract_nodeseek_op(raw: str) -> str:
     m = _NODESEEK_ARTICLE_RE.search(raw)
     if not m:
         return ""
     text = m.group(1)
+    text = _html_tables_to_markdown(text)
     text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", text)
     text = re.sub(r"(?i)<br\s*/?>", "\n", text)
     text = re.sub(r"(?i)</(p|li|div|h[1-6]|tr|blockquote)>", "\n", text)
@@ -286,6 +314,7 @@ def _extract_nodeloc_op(raw: str) -> str:
     if not p:
         return ""
     text = p.group(1)
+    text = _html_tables_to_markdown(text)
     text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", text)
     text = re.sub(r"(?i)<br\s*/?>", "\n", text)
     text = re.sub(r"(?i)</(p|li|div|h[1-6]|tr|blockquote)>", "\n", text)
@@ -378,11 +407,18 @@ def matches(title: str, keyword: str, match_mode: str = "substring") -> bool:
 
 
 _TRADE_INTENT_RE = re.compile(r"出|售|转|溢价|push|到期|剩余价值|折价|售价|清仓|甩卖", re.I)
+_COMPLETED_SALE_RE = re.compile(
+    r"出(?:售)?(?:出去|完|掉|清|尽)|售罄|售完|出清|都出(?:了|去)?|全出(?:了|去)?|没出|未出|不出了|没有了",
+    re.I,
+)
 
 
 def has_trade_intent(title: str) -> bool:
-    """标题是否带明显的出售/转让特征。"""
-    return _TRADE_INTENT_RE.search(title or "") is not None
+    """标题是否带明显的出售/转让特征；已售罄/都出出去了/没出等回顾表述不算。"""
+    text = title or ""
+    if _COMPLETED_SALE_RE.search(text):
+        return False
+    return _TRADE_INTENT_RE.search(text) is not None
 
 
 def section_allows(post_category, allowed, title: str, section_feed: bool) -> bool:
