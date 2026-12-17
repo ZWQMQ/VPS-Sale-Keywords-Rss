@@ -385,9 +385,9 @@ def _telegram_html_body(text: str, max_col_width: int = 24) -> str:
                 for ci, cell in enumerate(row):
                     cell = _tg_truncate_cell(cell, widths[ci])
                     cells.append(cell + " " * max(0, widths[ci] - _tg_display_width(cell)))
-                fmt.append(" | ".join(cells).rstrip())
+                fmt.append("  ".join(cells).rstrip())
                 if ri == 0:
-                    fmt.append(" | ".join("-" * w for w in widths))
+                    fmt.append("  ".join("-" * w for w in widths))
             out.append("<pre>" + _esc(chr(10).join(fmt)) + "</pre>")
             i = j
         else:
