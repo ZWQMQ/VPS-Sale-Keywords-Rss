@@ -240,13 +240,18 @@ def _source_label(post: dict) -> str:
     return post.get("source_name") or post.get("source") or ""
 
 
-def _summary_text(post: dict) -> str:
+_TELEGRAM_FULLTEXT_MAX_CHARS = 3000
+
+
+def _summary_text(post: dict, max_chars: Optional[int] = None) -> str:
     if not config.SUMMARY_ENABLED:
         return ""
     body = (post.get("content") or post.get("summary") or "").strip()
     if not body:
         return ""
     limit = config.NOTIFY_FULLTEXT_MAX_CHARS if post.get("content") else config.SUMMARY_MAX_CHARS
+    if max_chars is not None and limit > 0:
+        limit = min(limit, max_chars)
     if limit > 0 and len(body) > limit:
         body = body[:limit].rstrip() + "…"
     return body
@@ -333,7 +338,7 @@ def _build_notification(post: dict, matched_keywords: list[str], ai_text: Option
         f"👤 {_esc(post['author'])}\n"
         f"🔗 {_esc(post['link'])}"
     )
-    body = _summary_text(post)
+    body = _summary_text(post, _TELEGRAM_FULLTEXT_MAX_CHARS)
     if body:
         text += f"\n\n📝 {_esc(body)}"
     if ai_text:

@@ -91,7 +91,7 @@ SUMMARY_ENABLED: bool = _bool("SUMMARY_ENABLED", True)
 SUMMARY_MAX_CHARS: int = int(os.getenv("SUMMARY_MAX_CHARS", "200"))
 
 # 抓取到原帖正文后，推送里最多显示多少字符（RSS 摘要仍使用 SUMMARY_MAX_CHARS）
-NOTIFY_FULLTEXT_MAX_CHARS: int = int(os.getenv("NOTIFY_FULLTEXT_MAX_CHARS", "1000"))
+NOTIFY_FULLTEXT_MAX_CHARS: int = int(os.getenv("NOTIFY_FULLTEXT_MAX_CHARS", "4000"))
 
 # ── 订阅源 ───────────────────────────────────────────────
 # category_param: 该源是否支持 ?category=xxx 参数分开拉取
