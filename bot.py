@@ -243,10 +243,10 @@ def _source_label(post: dict) -> str:
 def _summary_text(post: dict) -> str:
     if not config.SUMMARY_ENABLED:
         return ""
-    body = (post.get("summary") or "").strip()
+    body = (post.get("content") or post.get("summary") or "").strip()
     if not body:
         return ""
-    limit = config.SUMMARY_MAX_CHARS
+    limit = config.NOTIFY_FULLTEXT_MAX_CHARS if post.get("content") else config.SUMMARY_MAX_CHARS
     if limit > 0 and len(body) > limit:
         body = body[:limit].rstrip() + "…"
     return body
@@ -413,6 +413,20 @@ def _post_message_key(post_key: Optional[str], post: dict) -> str:
     return "post:" + (post_key or f"{post.get('source')}:{post.get('post_id')}")
 
 
+async def _with_full_content(post: dict) -> dict:
+    """优先抓原帖正文用于推送文本；失败时退回 RSS 摘要。"""
+    if post.get("content"):
+        return post
+    try:
+        content = await monitor.fetch_topic_content(post, max(config.AI_MAX_INPUT_CHARS, config.NOTIFY_FULLTEXT_MAX_CHARS))
+    except Exception as exc:
+        logger.warning("原帖正文抓取异常，使用 RSS 摘要: %s", exc)
+        return post
+    if content:
+        return {**post, "content": content}
+    return post
+
+
 async def _deliver_notification(context, post: dict, matched_keywords: list[str],
                                 ai_text: Optional[str],
                                 post_key: Optional[str] = None) -> tuple[bool, list[str]]:
@@ -420,6 +434,7 @@ async def _deliver_notification(context, post: dict, matched_keywords: list[str]
     if not _active_targets():
         logger.info("推送通道均已关闭，跳过: %s", post["title"][:40])
         return True, []
+    post = await _with_full_content(post)
     key = _post_message_key(post_key, post)
     complete, remaining = await _deliver_message(
         context, key,

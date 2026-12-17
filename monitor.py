@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import logging
 import re
+import time
 from typing import Any, Optional
 
 import aiohttp
@@ -199,6 +200,24 @@ async def fetch_source(
 _NODELOC_TOPIC_RE = re.compile(r"https?://(?:www\.)?nodeloc\.com/t/([0-9]+)")
 _ARTICLE_OP_RE = re.compile(r'<article[^>]*class="[^"]*\bop\b[^"]*"[^>]*>(.*?)</article>', re.S | re.I)
 _PROSE_RE = re.compile(r'<div[^>]*class="[^"]*\bprose\b[^"]*"[^>]*>(.*?)</div>', re.S | re.I)
+_NODESEEK_TOPIC_RE = re.compile(r"https?://(?:www\.)?nodeseek\.com/post-([0-9]+)")
+_NODESEEK_ARTICLE_RE = re.compile(r'<article[^>]*class="[^"]*\bpost-content\b[^"]*"[^>]*>(.*?)</article>', re.S | re.I)
+_TOPIC_CONTENT_CACHE: dict[str, tuple[float, str]] = {}
+_TOPIC_CONTENT_CACHE_TTL = 300
+
+
+def _extract_nodeseek_op(raw: str) -> str:
+    m = _NODESEEK_ARTICLE_RE.search(raw)
+    if not m:
+        return ""
+    text = m.group(1)
+    text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", text)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|li|div|h[1-6]|tr|blockquote)>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    return "\n".join(line for line in lines if line)
 
 
 def _extract_nodeloc_op(raw: str) -> str:
@@ -218,30 +237,47 @@ def _extract_nodeloc_op(raw: str) -> str:
 
 
 async def fetch_topic_content(post: dict, max_chars: int = 4000) -> Optional[str]:
-    """抓取 NodeLoc 原帖首楼正文；仅支持 nodeloc.com/t/<id>，失败返回 None。"""
+    """抓取 NodeLoc / NodeSeek 原帖首楼正文；不支持或失败返回 None。"""
     link = post.get("link") or ""
+    url = None
+    extractor = None
     m = _NODELOC_TOPIC_RE.search(link)
-    if not m:
+    if m:
+        url = f"https://www.nodeloc.com/t/{m.group(1)}"
+        extractor = _extract_nodeloc_op
+    else:
+        m = _NODESEEK_TOPIC_RE.search(link)
+        if m:
+            url = f"https://www.nodeseek.com/post-{m.group(1)}-1"
+            extractor = _extract_nodeseek_op
+    if not url or extractor is None:
         return None
-    url = f"https://www.nodeloc.com/t/{m.group(1)}"
-    timeout = aiohttp.ClientTimeout(total=15)
-    try:
-        async with aiohttp.ClientSession(headers=dict(_HEADERS), timeout=timeout) as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    logger.warning("正文抓取 HTTP %s: %s", resp.status, url)
-                    return None
-                raw = await resp.text()
-    except Exception as exc:
-        logger.warning("正文抓取失败 %s: %s", url, exc)
-        return None
-    text = _extract_nodeloc_op(raw)
-    if not text:
-        return None
+    now = time.time()
+    cached = _TOPIC_CONTENT_CACHE.get(link)
+    if cached and now - cached[0] < _TOPIC_CONTENT_CACHE_TTL:
+        text = cached[1]
+    else:
+        timeout = aiohttp.ClientTimeout(total=15)
+        try:
+            async with aiohttp.ClientSession(headers=dict(_HEADERS), timeout=timeout) as session:
+                async with session.get(url) as resp:
+                    if resp.status != 200:
+                        logger.warning("正文抓取 HTTP %s: %s", resp.status, url)
+                        return None
+                    raw = await resp.text()
+        except Exception as exc:
+            logger.warning("正文抓取失败 %s: %s", url, exc)
+            return None
+        text = extractor(raw)
+        if not text:
+            return None
+        _TOPIC_CONTENT_CACHE[link] = (now, text)
+        if len(_TOPIC_CONTENT_CACHE) > 200:
+            oldest = min(_TOPIC_CONTENT_CACHE.items(), key=lambda kv: kv[1][0])[0]
+            _TOPIC_CONTENT_CACHE.pop(oldest, None)
     if max_chars > 0 and len(text) > max_chars:
         text = text[:max_chars].rstrip() + "…"
     return text
-
 
 _URL_START_RE = re.compile(r"https?://|www\.", re.I)
 _URL_STOP_RE = re.compile(r"[ \t\r\n\u4e00-\u9fff<>）)】」》]")
