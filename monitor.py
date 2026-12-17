@@ -265,31 +265,8 @@ _TOPIC_CONTENT_CACHE: dict[str, tuple[float, str]] = {}
 _TOPIC_CONTENT_CACHE_TTL = 300
 
 
-def _display_width(text: str) -> int:
-    return sum(2 if ord(ch) > 127 else 1 for ch in str(text or ""))
-
-
-def _wrap_table_fields(fields: list[str], limit: int = 56) -> list[str]:
-    lines = []
-    cur = ""
-    for field in fields:
-        field = field.strip()
-        if not field:
-            continue
-        if not cur:
-            cur = field
-        elif _display_width(cur + " ｜ " + field) <= limit:
-            cur += " ｜ " + field
-        else:
-            lines.append(cur)
-            cur = field
-    if cur:
-        lines.append(cur)
-    return lines
-
-
-def _html_tables_to_text(text: str) -> str:
-    """把 HTML <table> 转成卡片式纯文本，不依赖 Markdown 表格渲染。"""
+def _html_tables_to_markdown(text: str) -> str:
+    """把 HTML <table> 转成 Markdown 表格，避免表格内容被拆成一格一行。"""
     def repl(match):
         rows = []
         for tr in re.findall(r"(?is)<tr\b[^>]*>(.*?)</tr>", match.group(0)):
@@ -302,33 +279,16 @@ def _html_tables_to_text(text: str) -> str:
                 cell = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", cell)
                 cell = re.sub(r"<[^>]+>", "", cell)
                 cell = html.unescape(cell)
-                row.append(re.sub(r"\s+", " ", cell).strip())
+                cell = re.sub(r"\s+", " ", cell).strip().replace("|", "\\|")
+                row.append(cell)
             rows.append(row)
         if not rows:
             return ""
-        header = rows[0]
-        out = []
-        for row in rows[1:]:
-            if not any(cell for cell in row):
-                continue
-            if len(row) == 1:
-                out.append("• " + row[0])
-                continue
-            title = row[0]
-            fields = []
-            for idx, val in enumerate(row[1:], 1):
-                label = header[idx] if idx < len(header) else ""
-                if label:
-                    fields.append(f"{label}：{val}" if val else f"{label}：—")
-                elif val:
-                    fields.append(val)
-            if title:
-                out.append(f"• {title}")
-            for line in _wrap_table_fields(fields):
-                out.append("  " + line)
-        if not out:
-            out = [" ｜ ".join(row) for row in rows]
-        return "\n" + "\n".join(out) + "\n"
+        width = max(len(r) for r in rows)
+        rows = [r + [""] * (width - len(r)) for r in rows]
+        lines = ["| " + " | ".join(rows[0]) + " |", "| " + " | ".join(["---"] * width) + " |"]
+        lines += ["| " + " | ".join(r) + " |" for r in rows[1:]]
+        return "\n" + "\n".join(lines) + "\n"
     return re.sub(r"(?is)<table\b[^>]*>.*?</table>", repl, text)
 
 
@@ -337,7 +297,7 @@ def _extract_nodeseek_op(raw: str) -> str:
     if not m:
         return ""
     text = m.group(1)
-    text = _html_tables_to_text(text)
+    text = _html_tables_to_markdown(text)
     text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", text)
     text = re.sub(r"(?i)<br\s*/?>", "\n", text)
     text = re.sub(r"(?i)</(p|li|div|h[1-6]|tr|blockquote)>", "\n", text)
@@ -354,7 +314,7 @@ def _extract_nodeloc_op(raw: str) -> str:
     if not p:
         return ""
     text = p.group(1)
-    text = _html_tables_to_text(text)
+    text = _html_tables_to_markdown(text)
     text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", text)
     text = re.sub(r"(?i)<br\s*/?>", "\n", text)
     text = re.sub(r"(?i)</(p|li|div|h[1-6]|tr|blockquote)>", "\n", text)
