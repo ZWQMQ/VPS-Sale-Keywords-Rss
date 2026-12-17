@@ -347,6 +347,27 @@ def _build_notification(post: dict, matched_keywords: list[str], ai_text: Option
     return text
 
 
+def _with_markdown_table_spacing(text: str) -> str:
+    """Markdown 表格前必须空一行，否则企业微信等解析器会把它当普通段落。"""
+    lines = str(text or "").splitlines()
+    table_re = re.compile(r"^\s*\|.*\|\s*$")
+    out = []
+    i = 0
+    while i < len(lines):
+        if not table_re.match(lines[i]):
+            out.append(lines[i])
+            i += 1
+            continue
+        if out and out[-1].strip():
+            out.append("")
+        while i < len(lines) and table_re.match(lines[i]):
+            out.append(lines[i])
+            i += 1
+        if i < len(lines) and lines[i].strip():
+            out.append("")
+    return "\n".join(out)
+
+
 def _build_notification_plain(post: dict, matched_keywords: list[str], ai_text: Optional[str] = None) -> str:
     kw_tags = " ".join(matched_keywords)
     cat = post.get("category") or ""
@@ -363,7 +384,7 @@ def _build_notification_plain(post: dict, matched_keywords: list[str], ai_text: 
     )
     body = _summary_text(post)
     if body:
-        text += f"\n\n📝 {body}"
+        text += f"\n\n📝 {_with_markdown_table_spacing(body)}"
     if ai_text:
         text += f"\n\n🤖 AI 分析\n{ai_text}"
     return text
