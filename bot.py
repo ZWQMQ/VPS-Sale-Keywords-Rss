@@ -357,7 +357,7 @@ def _tg_truncate_cell(text: str, width: int) -> str:
 
 
 def _telegram_html_body(text: str) -> str:
-    """Telegram 不支持表格；改为纵向条目文本，避免窄屏挤压或依赖左右滑动。"""
+    """Telegram 不支持表格；转为紧凑列表：表头只显示一次，每条数据一行标题 + 一行值。"""
     lines = str(text or "").splitlines()
     out = []
     i = 0
@@ -371,28 +371,20 @@ def _telegram_html_body(text: str) -> str:
             while j < n and _TG_TABLE_ROW_RE.match(lines[j]) and not _TG_TABLE_SEP_RE.match(lines[j]):
                 rows.append(_tg_split_md_row(lines[j]))
                 j += 1
-            if out and out[-1].strip():
-                out.append("")
             cols = max([len(header)] + [len(r) for r in rows])
-            header = header + [""] * (cols - len(header))
+            header = [c.strip() for c in header] + [""] * (cols - len(header))
+            labels = [c for c in header if c]
+            if len(labels) > 1:
+                out.append("<i>" + _esc(" / ".join(labels)) + "</i>")
             for row in rows:
-                row = row + [""] * (cols - len(row))
-                title = row[0].strip()
-                fields = []
-                for ci in range(1, cols):
-                    val = row[ci].strip()
-                    if not val:
-                        continue
-                    label = header[ci].strip()
-                    if label:
-                        fields.append(_esc(label) + "：" + _esc(val))
-                    else:
-                        fields.append(_esc(val))
+                row = [c.strip() for c in row] + [""] * (cols - len(row))
+                title = row[0]
+                vals = [c for c in row[1:] if c]
                 if title:
                     out.append("• <b>" + _esc(title) + "</b>")
-                for k in range(0, len(fields), 2):
-                    out.append("  " + " · ".join(fields[k:k + 2]))
-            if rows:
+                if vals:
+                    out.append("  " + _esc(" / ".join(vals)))
+            if out and out[-1].strip():
                 out.append("")
             i = j
         else:
