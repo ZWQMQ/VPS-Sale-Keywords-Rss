@@ -356,8 +356,8 @@ def _tg_truncate_cell(text: str, width: int) -> str:
     return out + "…"
 
 
-def _telegram_html_body(text: str, max_col_width: int = 24) -> str:
-    """把 Markdown 表格在 Telegram 端转为等宽对齐的 <pre> 代码块，其余内容按 HTML 转义。"""
+def _telegram_html_body(text: str) -> str:
+    """Telegram 不支持表格；改为纵向条目文本，避免窄屏挤压或依赖左右滑动。"""
     lines = str(text or "").splitlines()
     out = []
     i = 0
@@ -371,29 +371,34 @@ def _telegram_html_body(text: str, max_col_width: int = 24) -> str:
             while j < n and _TG_TABLE_ROW_RE.match(lines[j]) and not _TG_TABLE_SEP_RE.match(lines[j]):
                 rows.append(_tg_split_md_row(lines[j]))
                 j += 1
-            all_rows = [header] + rows
-            cols = max(len(r) for r in all_rows)
-            all_rows = [r + [""] * (cols - len(r)) for r in all_rows]
-            widths = [0] * cols
-            for row in all_rows:
-                for ci, cell in enumerate(row):
-                    widths[ci] = max(widths[ci], _tg_display_width(cell))
-            widths = [max(2, min(w, max_col_width)) for w in widths]
-            fmt = []
-            for ri, row in enumerate(all_rows):
-                cells = []
-                for ci, cell in enumerate(row):
-                    cell = _tg_truncate_cell(cell, widths[ci])
-                    cells.append(cell + " " * max(0, widths[ci] - _tg_display_width(cell)))
-                fmt.append("  ".join(cells).rstrip())
-                if ri == 0:
-                    fmt.append("  ".join("-" * w for w in widths))
-            out.append("<pre>" + _esc(chr(10).join(fmt)) + "</pre>")
+            if out and out[-1].strip():
+                out.append("")
+            cols = max([len(header)] + [len(r) for r in rows])
+            header = header + [""] * (cols - len(header))
+            for row in rows:
+                row = row + [""] * (cols - len(row))
+                title = row[0].strip()
+                fields = []
+                for ci in range(1, cols):
+                    val = row[ci].strip()
+                    if not val:
+                        continue
+                    label = header[ci].strip()
+                    if label:
+                        fields.append(_esc(label) + "：" + _esc(val))
+                    else:
+                        fields.append(_esc(val))
+                if title:
+                    out.append("• <b>" + _esc(title) + "</b>")
+                for k in range(0, len(fields), 2):
+                    out.append("  " + " · ".join(fields[k:k + 2]))
+            if rows:
+                out.append("")
             i = j
         else:
             out.append(_esc(lines[i]))
             i += 1
-    return chr(10).join(out)
+    return chr(10).join(out).strip()
 
 
 def _build_notification(post: dict, matched_keywords: list[str], ai_text: Optional[str] = None) -> str:
