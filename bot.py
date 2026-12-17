@@ -325,6 +325,77 @@ def _format_history(rows: list[dict], max_chars: int = 2500) -> str:
     return chr(10).join(lines) or "无"
 
 
+_TG_TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
+_TG_TABLE_SEP_RE = re.compile(r"^\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*$")
+
+
+def _tg_display_width(text: str) -> int:
+    return sum(2 if ord(ch) > 127 else 1 for ch in str(text or ""))
+
+
+def _tg_split_md_row(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [c.strip() for c in s.split("|")]
+
+
+def _tg_truncate_cell(text: str, width: int) -> str:
+    if _tg_display_width(text) <= width:
+        return text
+    out = ""
+    w = 0
+    for ch in text:
+        cw = 2 if ord(ch) > 127 else 1
+        if w + cw > width - 1:
+            break
+        out += ch
+        w += cw
+    return out + "…"
+
+
+def _telegram_html_body(text: str, max_col_width: int = 24) -> str:
+    """把 Markdown 表格在 Telegram 端转为等宽对齐的 <pre> 代码块，其余内容按 HTML 转义。"""
+    lines = str(text or "").splitlines()
+    out = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        if (i + 1 < n and _TG_TABLE_ROW_RE.match(lines[i])
+                and _TG_TABLE_SEP_RE.match(lines[i + 1])):
+            header = _tg_split_md_row(lines[i])
+            j = i + 2
+            rows = []
+            while j < n and _TG_TABLE_ROW_RE.match(lines[j]) and not _TG_TABLE_SEP_RE.match(lines[j]):
+                rows.append(_tg_split_md_row(lines[j]))
+                j += 1
+            all_rows = [header] + rows
+            cols = max(len(r) for r in all_rows)
+            all_rows = [r + [""] * (cols - len(r)) for r in all_rows]
+            widths = [0] * cols
+            for row in all_rows:
+                for ci, cell in enumerate(row):
+                    widths[ci] = max(widths[ci], _tg_display_width(cell))
+            widths = [max(2, min(w, max_col_width)) for w in widths]
+            fmt = []
+            for ri, row in enumerate(all_rows):
+                cells = []
+                for ci, cell in enumerate(row):
+                    cell = _tg_truncate_cell(cell, widths[ci])
+                    cells.append(cell + " " * max(0, widths[ci] - _tg_display_width(cell)))
+                fmt.append(" | ".join(cells).rstrip())
+                if ri == 0:
+                    fmt.append(" | ".join("-" * w for w in widths))
+            out.append("<pre>" + _esc(chr(10).join(fmt)) + "</pre>")
+            i = j
+        else:
+            out.append(_esc(lines[i]))
+            i += 1
+    return chr(10).join(out)
+
+
 def _build_notification(post: dict, matched_keywords: list[str], ai_text: Optional[str] = None) -> str:
     kw_tags = " ".join(f"<code>{_esc(k)}</code>" for k in matched_keywords)
     cat = post.get("category") or ""
@@ -341,9 +412,9 @@ def _build_notification(post: dict, matched_keywords: list[str], ai_text: Option
     )
     body = _summary_text(post, _TELEGRAM_FULLTEXT_MAX_CHARS)
     if body:
-        text += f"\n\n📝 {_esc(body)}"
+        text += f"\n\n📝 {_telegram_html_body(body)}"
     if ai_text:
-        text += f"\n\n🤖 <b>AI 分析</b>\n{_esc(ai_text)}"
+        text += f"\n\n🤖 <b>AI 分析</b>\n{_telegram_html_body(ai_text)}"
     return text
 
 
@@ -365,7 +436,7 @@ def _with_markdown_table_spacing(text: str) -> str:
             i += 1
         if i < len(lines) and lines[i].strip():
             out.append("")
-    return "\n".join(out)
+    return chr(10).join(out)
 
 
 def _build_notification_plain(post: dict, matched_keywords: list[str], ai_text: Optional[str] = None) -> str:
@@ -395,7 +466,7 @@ def _build_ai_notification(post: dict, ai_text: str) -> str:
     return (
         "🤖 <b>AI 分析</b>\n"
         f"📌 <a href=\"{_esc(post.get('link') or '')}\">{_esc(post.get('title') or '')}</a>\n\n"
-        f"{_esc(ai_text)}"
+        f"{_telegram_html_body(ai_text)}"
     )
 
 
