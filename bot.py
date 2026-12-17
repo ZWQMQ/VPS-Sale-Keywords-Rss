@@ -373,18 +373,20 @@ def _telegram_html_body(text: str) -> str:
                 j += 1
             cols = max([len(header)] + [len(r) for r in rows])
             header = [c.strip() for c in header] + [""] * (cols - len(header))
+            block = []
             labels = [c for c in header if c]
             if len(labels) > 1:
-                out.append("<i>" + _esc(" / ".join(labels)) + "</i>")
+                block.append(_esc(" / ".join(labels)))
             for row in rows:
                 row = [c.strip() for c in row] + [""] * (cols - len(row))
                 title = row[0]
                 vals = [c for c in row[1:] if c]
                 if title:
-                    out.append("• <b>" + _esc(title) + "</b>")
+                    block.append("• " + _esc(title))
                 if vals:
-                    out.append("  " + _esc(" / ".join(vals)))
-            if out and out[-1].strip():
+                    block.append("  " + _esc(" / ".join(vals)))
+            if block:
+                out.append("<pre>" + chr(10).join(block) + "</pre>")
                 out.append("")
             i = j
         else:
