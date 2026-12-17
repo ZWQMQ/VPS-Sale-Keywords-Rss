@@ -247,6 +247,7 @@ def _summary_text(post: dict, max_chars: Optional[int] = None) -> str:
     if not config.SUMMARY_ENABLED:
         return ""
     body = (post.get("content") or post.get("summary") or "").strip()
+    body = monitor.strip_health_reports(body).strip()
     if not body:
         return ""
     limit = config.NOTIFY_FULLTEXT_MAX_CHARS if post.get("content") else config.SUMMARY_MAX_CHARS

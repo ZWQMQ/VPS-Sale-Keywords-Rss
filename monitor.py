@@ -48,7 +48,66 @@ def clean_summary(value: str) -> str:
     text = _BLOCK_RE.sub(" ", text)
     text = _TAG_RE.sub("", text)
     text = html.unescape(text)
-    return _WS_RE.sub(" ", text).strip()
+    cleaned = _WS_RE.sub(" ", text).strip()
+    return strip_health_reports(cleaned)
+
+
+_REPORT_START_RE = re.compile(
+    r'^(?:[💻🎬🌐📊🛜]\s*)?(?:基本信息|IP质量|网络质量)\s*$'
+    r'|(?:硬件质量体检报告|IP质量体检报告|网络质量体检报告)'
+)
+_REPORT_HINT_RE = re.compile(
+    r'Check\.Place|xykt|体检报告|感谢使用xy系列脚本|脚本版本：|报告时间：|[+#=]{10,}'
+)
+_REPORT_END_RE = re.compile(r'报告链接\s*[：:]')
+_REPORT_SINGLE_MARKERS = (
+    '💻基本信息', '🎬IP质量', '🌐网络质量',
+    '硬件质量体检报告', 'IP质量体检报告', '网络质量体检报告',
+)
+
+
+def strip_health_reports(text: str) -> str:
+    """移除 xykt / Check.Place 系列的长篇体检报告，保留正文其余内容。"""
+    text = str(text or '')
+    if not text:
+        return ''
+    lines = text.splitlines()
+    if len(lines) <= 1:
+        positions = [text.find(m) for m in _REPORT_SINGLE_MARKERS if text.find(m) >= 0]
+        if positions:
+            pos = min(positions)
+            if _REPORT_HINT_RE.search(text[pos:]):
+                return text[:pos].rstrip()
+        return text
+
+    out = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        is_start = bool(_REPORT_START_RE.search(stripped))
+        if is_start:
+            window = '\n'.join(lines[i:i + 25])
+            if not _REPORT_HINT_RE.search(window):
+                is_start = False
+        if is_start:
+            i += 1
+            while i < n:
+                if _REPORT_END_RE.search(lines[i]):
+                    i += 1
+                    break
+                i += 1
+            while i < n:
+                tail = lines[i].strip()
+                if not tail or re.match(r'^(?:[#*=\-+]{5,}|NodeQuality(?:链接)?|📍.*)$', tail):
+                    i += 1
+                    continue
+                break
+            continue
+        out.append(line)
+        i += 1
+    return '\n'.join(out).strip()
 
 
 # 版块别名：不同订阅源对同一版块用不同写法，统一归一到 canonical
@@ -269,6 +328,7 @@ async def fetch_topic_content(post: dict, max_chars: int = 4000) -> Optional[str
             logger.warning("正文抓取失败 %s: %s", url, exc)
             return None
         text = extractor(raw)
+        text = strip_health_reports(text).strip()
         if not text:
             return None
         _TOPIC_CONTENT_CACHE[link] = (now, text)
