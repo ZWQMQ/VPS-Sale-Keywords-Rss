@@ -524,12 +524,40 @@ async def _with_full_content(post: dict) -> dict:
     return post
 
 
+def _active_keywords_or_all(matched_keywords: list[str]) -> list[str]:
+    """读取当前启用关键词；已从数据库删除的关键词不再参与推送。读取失败时放行，避免误丢通知。"""
+    try:
+        active = {
+            str(kw.get("keyword") or "").strip().lower()
+            for kw in storage.list_keywords()
+            if kw.get("enabled", True)
+        }
+    except Exception as exc:
+        logger.warning("读取关键词表失败，跳过删除复查: %s", exc)
+        return list(matched_keywords or [])
+    return [k for k in (matched_keywords or []) if str(k).strip().lower() in active]
+
+
+def _pending_delivery_keywords(post_key: str) -> Optional[list[str]]:
+    try:
+        for item in storage.pending_deliveries():
+            if item.get("post_key") == post_key:
+                return item.get("keywords") or []
+    except Exception:
+        pass
+    return None
+
+
 async def _deliver_notification(context, post: dict, matched_keywords: list[str],
                                 ai_text: Optional[str],
                                 post_key: Optional[str] = None) -> tuple[bool, list[str]]:
     """返回（是否所有渠道都送达，仍未送达的目标）；不再用「任一成功」判断整帖成功。"""
     if not _active_targets():
         logger.info("推送通道均已关闭，跳过: %s", post["title"][:40])
+        return True, []
+    matched_keywords = _active_keywords_or_all(matched_keywords)
+    if not matched_keywords:
+        logger.info("命中关键词已删除，取消推送: %s", post["title"][:40])
         return True, []
     post = await _with_full_content(post)
     key = _post_message_key(post_key, post)
@@ -590,6 +618,11 @@ async def _deliver_ai_notification(context, post: dict, ai_text: str,
     if not _active_targets():
         logger.info("推送通道均已关闭，跳过 AI 分析推送: %s", post["title"][:40])
         return True, []
+    if post_key:
+        pending_kws = _pending_delivery_keywords(post_key)
+        if pending_kws is not None and not _active_keywords_or_all(pending_kws):
+            logger.info("命中关键词已删除，取消 AI 分析推送: %s", post["title"][:40])
+            return True, []
     key = "ai:" + (post_key or f"{post.get('source')}:{post.get('post_id')}")
     complete, remaining = await _deliver_message(
         context, key,
@@ -1278,8 +1311,21 @@ async def _resume_deliveries(context) -> None:
 
 async def _resume_pass(context) -> None:
     max_attempts = max(8, int(config.PUSH_MAX_RETRIES) * 3)
+    pending_keywords = {}
+    try:
+        pending_keywords = {item["post_key"]: item.get("keywords") or [] for item in storage.pending_deliveries()}
+    except Exception as exc:
+        logger.warning("读取待发送队列失败: %s", exc)
     for msg in storage.pending_push_messages(time.time()):
         key = msg["message_key"]
+        if key.startswith("post:") or key.startswith("ai:"):
+            delivery_key = key.split(":", 1)[1]
+            if delivery_key in pending_keywords and not _active_keywords_or_all(pending_keywords[delivery_key]):
+                logger.info("命中关键词已删除，取消补发消息: %s", delivery_key)
+                storage.delete_push_message(key)
+                storage.remove_delivery(delivery_key)
+                storage.mark_seen(delivery_key)
+                continue
         if msg["attempts"] >= max_attempts:
             if key.startswith("ai:"):
                 storage.remove_delivery(key[3:])
@@ -1493,6 +1539,20 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE, *, background_delivery:
 
 
 async def _deliver_posts(context, matched_posts: list) -> None:
+    active_posts = []
+    for post_key, post, kws in matched_posts:
+        kept = _active_keywords_or_all(kws)
+        if not kept:
+            logger.info("命中关键词已删除，取消推送: %s", post["title"][:40])
+            storage.mark_seen(post_key)
+            storage.remove_delivery(post_key)
+            storage.delete_push_message(_post_message_key(post_key, post))
+            storage.delete_push_message("ai:" + post_key)
+            continue
+        active_posts.append((post_key, post, kept))
+    matched_posts = active_posts
+    if not matched_posts:
+        return
     cap = config.MAX_NOTIFICATIONS_PER_POLL
     to_send = matched_posts[:cap]
     overflow = matched_posts[cap:]
@@ -1517,6 +1577,10 @@ async def _deliver_posts(context, matched_posts: list) -> None:
         for post_key, post, kws, delivered in pending:
             if not delivered:
                 # 原帖还没发全：留在队列里等下一轮只补失败渠道，AI 阶段等发全再做
+                continue
+            if not _active_keywords_or_all(kws):
+                logger.info("命中关键词已删除，跳过 AI 分析推送: %s", post["title"][:40])
+                storage.remove_delivery(post_key)
                 continue
             try:
                 post, ai_text = await _analyze_post(post)
@@ -1547,6 +1611,11 @@ async def _deliver_posts(context, matched_posts: list) -> None:
                                post["title"][:40], ",".join(ai_remaining))
     else:
         for post_key, post, kws in to_send:
+            if not _active_keywords_or_all(kws):
+                logger.info("命中关键词已删除，取消推送: %s", post["title"][:40])
+                storage.mark_seen(post_key)
+                storage.remove_delivery(post_key)
+                continue
             ai_text = None
             ai_succeeded = False
             if ai.is_enabled():
