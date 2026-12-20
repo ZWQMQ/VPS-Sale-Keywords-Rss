@@ -81,6 +81,21 @@ async def _fx_note() -> str:
 _BOILER_RE = re.compile(r"(未提供|未说明|未注明|未提及|无法确认|无法计算|信息不足|原帖|帖子未|正文未|仅显示|费用未知|周期未知|日期未知|不详|未知)")
 
 
+_SECTION_HEADER_RE = re.compile(
+    r"(?m)^[ \t\u3000]*(?:#{1,6}[ \t\u3000]*)?(?:\*\*|__)?[ \t\u3000]*"
+    r"(?:【\s*(概况|行情)\s*】|\[\s*(概况|行情)\s*\]|(概况|行情))"
+    r"[ \t\u3000]*(?:\*\*|__)?[ \t\u3000]*[：:]?[ \t\u3000]*"
+)
+
+
+def _normalize_section_headers(text: str) -> str:
+    """部分模型把【概况】/【行情】写成 概况：/行情：，解析前统一为段标。"""
+    return _SECTION_HEADER_RE.sub(
+        lambda match: f"【{match.group(1) or match.group(2) or match.group(3)}】",
+        text,
+    )
+
+
 def _strip_boilerplate(text: str) -> str:
     """删掉概况末尾的免责声明/缺失说明，保留有效字段。"""
     idx = text.find("【行情】")
@@ -650,6 +665,7 @@ async def _analyze_provider(post: dict, history: str, provider: str) -> Optional
             # 防污染：部分模型会把工具调用语法当正文输出（如 <search><query>...）
             if "<search" in content.lower() or "<query>" in content.lower():
                 raise AIAnalysisError("模型输出包含工具调用语法，无法作为分析结果")
+            content = _normalize_section_headers(content)
             mark_start = content.find("【")
             if mark_start < 0:
                 raise AIAnalysisError("模型输出缺少所需段落标记")
