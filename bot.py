@@ -283,7 +283,24 @@ def _history_tokens(text: str) -> set[str]:
     return out
 
 
+_TEST_REPORT_TITLE_RE = re.compile(
+    r"(?:^|[\[【(（\s])(?:TQ|NQ)(?:[\]】)）\s/+&]|$)"
+    r"|NodeQuality|TCPQuality|TQ\s*测试|NQ\s*测试|晚高峰复测|(?:测速|测试|测评)报告|留档",
+    re.I,
+)
+_SALE_OR_BUY_RE = re.compile(r"出(?!乎|价)|售|卖|转(?!发)|收", re.I)
+
+
+def _is_test_report_title(title: str) -> bool:
+    """NQ/TQ/NodeQuality 等测试报告不是行情；出售帖附带测试链接则仍保留。"""
+    text = title or ""
+    if not _TEST_REPORT_TITLE_RE.search(text):
+        return False
+    return _SALE_OR_BUY_RE.search(text) is None
+
+
 def _filter_history(rows: list[dict], title: str, source: str | None = None) -> list[dict]:
+    rows = [r for r in rows if not _is_test_report_title(r.get("title") or "")]
     tokens = _history_tokens(title)
     if not tokens:
         # 中文标题提取不到型号 token 时，退回同源最近记录，避免把全站无关帖塞给 AI
