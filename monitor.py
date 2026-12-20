@@ -407,7 +407,7 @@ def matches(title: str, keyword: str, match_mode: str = "substring") -> bool:
     return kw in hay
 
 
-_TRADE_INTENT_RE = re.compile(r"出|售|转|溢价|push|到期|剩余价值|折价|售价|清仓|甩卖", re.I)
+_TRADE_INTENT_RE = re.compile(r"出|售|(?<!中)转(?!发)|溢价|push|到期|剩余价值|折价|售价|清仓|甩卖", re.I)
 _COMPLETED_SALE_RE = re.compile(
     r"已出(?:了|掉|完|清|售)?|出(?:售)?(?:出去|完了?|掉了?|清了?|尽|了)|售罄|售完|出清|都出(?:了|去)?|全出(?:了|去)?|没出|未出|不出了|没有了",
     re.I,
