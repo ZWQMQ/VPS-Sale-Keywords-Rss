@@ -32,19 +32,23 @@ class MarketSourceTest(unittest.TestCase):
             with self.subTest(title=title):
                 self.assertFalse(bot._is_test_report_title(title))
 
-    def test_history_filter_drops_test_reports_but_keeps_sale(self):
+    def test_history_filter_keeps_sale_and_labels_test_reports(self):
         rows = [
             {"source": "nodeseek", "title": "[TQ+NQ]晚高峰复测V6VPS HK独立v4", "summary": "", "link": "https://example.com/test"},
             {"source": "nodeseek", "title": "出 v6vps 本站 v4三网优化 4.76刀/月", "summary": "", "link": "https://example.com/sale"},
         ]
         filtered = bot._filter_history(rows, "v6vps")
-        self.assertEqual([row["link"] for row in filtered], ["https://example.com/sale"])
+        self.assertEqual({row["link"] for row in filtered}, {"https://example.com/test", "https://example.com/sale"})
+        history = bot._format_history(filtered)
+        self.assertIn("- [评测] [TQ+NQ]晚高峰复测V6VPS", history)
+        self.assertIn("- [nodeseek] 出 v6vps", history)
 
     def test_prompt_forbids_test_reports_as_market_evidence(self):
         prompt = config.AI_SYSTEM_PROMPT
         self.assertIn("NQ/TQ", prompt)
         self.assertIn("不是行情", prompt)
         self.assertIn("出售帖正文附带 NQ/TQ 测试链接不影响该出售帖", prompt)
+        self.assertIn("【评测】", prompt)
 
 
 if __name__ == "__main__":

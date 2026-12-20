@@ -34,5 +34,27 @@ class SectionHeaderTest(unittest.TestCase):
         self.assertEqual(ai._normalize_section_headers(text), text)
 
 
+class ReviewSectionLayoutTest(unittest.TestCase):
+    def test_plain_review_header_is_normalized(self):
+        fixed = ai._normalize_section_headers("【概况】商品：VPS\n\n【行情】\n行情行\n评测：\n测试行")
+        self.assertIn("\n【评测】\n测试行", fixed)
+
+    def test_market_layout_keeps_review_separate(self):
+        text = (
+            "【概况】商品：VPS\n\n"
+            "【行情】2026-12-19，挂牌：https://example.com/sale\n"
+            "【评测】2026-12-18，测试：https://example.com/test1\n"
+            "2026-12-17，复测：https://example.com/test2"
+        )
+        fixed = ai._layout_market(text)
+        self.assertEqual(
+            fixed,
+            "【概况】商品：VPS\n\n"
+            "【行情】2026-12-19，挂牌：https://example.com/sale\n\n"
+            "【评测】2026-12-18，测试：https://example.com/test1\n"
+            "2026-12-17，复测：https://example.com/test2",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

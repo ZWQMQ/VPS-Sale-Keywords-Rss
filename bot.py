@@ -300,7 +300,6 @@ def _is_test_report_title(title: str) -> bool:
 
 
 def _filter_history(rows: list[dict], title: str, source: str | None = None) -> list[dict]:
-    rows = [r for r in rows if not _is_test_report_title(r.get("title") or "")]
     tokens = _history_tokens(title)
     if not tokens:
         # 中文标题提取不到型号 token 时，退回同源最近记录，避免把全站无关帖塞给 AI
@@ -329,7 +328,8 @@ def _format_history(rows: list[dict], max_chars: int = 2500) -> str:
         if not title:
             continue
         summary = (row.get("summary") or "").strip().replace(chr(10), " ")
-        line = f"- [{row.get('source')}] {title}"
+        label = "评测" if _is_test_report_title(title) else row.get("source")
+        line = f"- [{label}] {title}"
         if summary:
             line += f"｜{summary[:120]}"
         link = row.get("link") or ""

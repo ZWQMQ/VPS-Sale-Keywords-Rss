@@ -83,7 +83,7 @@ _BOILER_RE = re.compile(r"(未提供|未说明|未注明|未提及|无法确认|
 
 _SECTION_HEADER_RE = re.compile(
     r"(?m)^[ \t\u3000]*(?:#{1,6}[ \t\u3000]*)?(?:\*\*|__)?[ \t\u3000]*"
-    r"(?:【\s*(概况|行情)\s*】|\[\s*(概况|行情)\s*\]|(概况|行情))"
+    r"(?:【\s*(概况|行情|评测)\s*】|\[\s*(概况|行情|评测)\s*\]|(概况|行情|评测))"
     r"[ \t\u3000]*(?:\*\*|__)?[ \t\u3000]*[：:]?[ \t\u3000]*"
 )
 
@@ -113,6 +113,7 @@ def _strip_boilerplate(text: str) -> str:
 
 
 _MARKET_MARK = "【行情】"
+_REVIEW_MARK = "【评测】"
 _URL_RE = re.compile(r"https?://[^\s，,；;、）)】]+")
 _LINE_TAIL_PUNCT = "。．.！!？?；;，,、"
 
@@ -121,14 +122,7 @@ def _strip_line_tail(line: str) -> str:
     return line.rstrip().rstrip(_LINE_TAIL_PUNCT).rstrip()
 
 
-def _layout_market(text: str) -> str:
-    """行情多条分行：每条行情独占一行，行尾不留标点。"""
-    if _MARKET_MARK not in text:
-        return text
-    idx = text.find(_MARKET_MARK)
-    overview = text[:idx].rstrip()
-    head = (overview + "\n\n" if overview else "") + _MARKET_MARK
-    body = text[idx + len(_MARKET_MARK) :]
+def _layout_link_items(body: str) -> list[str]:
     items: list[str] = []
     for raw in body.splitlines():
         line = raw.strip()
@@ -150,11 +144,34 @@ def _layout_market(text: str) -> str:
         tail = _strip_line_tail(line[start:]) if start < len(line) else ""
         if tail:
             items.append(tail)
-    if not items:
-        return head
-    out = head + items[0]
-    if len(items) > 1:
-        out += chr(10) + chr(10).join(items[1:])
+    return items
+
+
+def _layout_market(text: str) -> str:
+    """行情多条分行；评测段保持独立，每条测试报告一行。"""
+    if _MARKET_MARK not in text:
+        return text
+    idx = text.find(_MARKET_MARK)
+    overview = text[:idx].rstrip()
+    head = (overview + "\n\n" if overview else "") + _MARKET_MARK
+    body = text[idx + len(_MARKET_MARK) :]
+    review_body = None
+    review_idx = body.find(_REVIEW_MARK)
+    if review_idx >= 0:
+        review_body = body[review_idx + len(_REVIEW_MARK) :]
+        body = body[:review_idx]
+    items = _layout_link_items(body)
+    out = head
+    if items:
+        out += items[0]
+        if len(items) > 1:
+            out += chr(10) + chr(10).join(items[1:])
+    if review_body is not None:
+        review_items = _layout_link_items(review_body)
+        if review_items:
+            out += "\n\n" + _REVIEW_MARK + review_items[0]
+            if len(review_items) > 1:
+                out += chr(10) + chr(10).join(review_items[1:])
     return out
 
 
