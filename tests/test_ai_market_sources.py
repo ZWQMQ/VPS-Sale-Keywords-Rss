@@ -56,6 +56,11 @@ class MarketSourceTest(unittest.TestCase):
         self.assertIn("datawave", tokens)
         self.assertIn("hk", tokens)
 
+    def test_history_tokens_split_compact_brand_and_region(self):
+        tokens = bot._history_tokens("［出］33.75实际支付剩余价值出taxisg5刀，刚刚开机的。")
+        self.assertIn("taxi", tokens)
+        self.assertIn("sg", tokens)
+
 
 if __name__ == "__main__":
     unittest.main()

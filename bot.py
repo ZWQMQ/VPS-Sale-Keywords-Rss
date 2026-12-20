@@ -283,6 +283,10 @@ def _history_tokens(text: str) -> set[str]:
     # 地区代码也是同款机型的强特征，避免同品牌其他地区帖子把本地区测试挤掉
     for m in re.finditer(r"(?<![a-z])(hk|sg|jp|tw|us|de|uk|fr|nl|ca|au|kr|in|br)(?![a-z])", (text or "").lower()):
         out.add(m.group(1))
+    # 连写机型如 taxisg5 / datawavehk：拆出品牌与地区代码
+    for m in re.finditer(r"(?<![a-z])([a-z]{3,}?)(hk|sg|jp|tw|us|de|uk|fr|nl|ca|au|kr|in|br)(?=\d|[^a-z]|$)", (text or "").lower()):
+        out.add(m.group(1))
+        out.add(m.group(2))
     return out
 
 
