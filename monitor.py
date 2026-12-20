@@ -436,6 +436,9 @@ def section_allows(post_category, allowed, title: str, section_feed: bool) -> bo
 
 _NON_BUY_SHOU_RE = re.compile(r"收(?:的|款|费|到|了|入|取|据|回|纳|管)|(?:刚|已|新|才|先|后)收")
 _SELL_MARK_RE = re.compile(r"出(?!乎)|售|卖|转(?!发)|溢价|push|到期|剩余价值|折价", re.I)
+# 明确出售动作：用于“出/收同时出现”时避免把转让帖当成纯求购帖。
+# “出的联系/卖的私/出价”属于求购帖的常见说法，不算明确出售。
+_STRONG_SELL_RE = re.compile(r"(?<!的)出(?!乎|价|的)|售(?!的|家)|卖(?!的|家)|转(?!发|的)", re.I)
 
 
 def _is_buy_request(title: str) -> bool:
@@ -473,7 +476,10 @@ def is_blacklisted(post: dict, blacklist: list[dict]) -> Optional[str]:
         title_only = mode == "substring" and len(keyword) == 1 and not keyword.isascii()
         if title_only:
             if keyword == "收":
-                if "收" in title and (_is_buy_request(title) or not _SELL_MARK_RE.search(title)):
+                if "收" in title and (
+                    (_is_buy_request(title) and not _STRONG_SELL_RE.search(title))
+                    or not _SELL_MARK_RE.search(title)
+                ):
                     return keyword
                 continue
             if matches(title, keyword, mode):
