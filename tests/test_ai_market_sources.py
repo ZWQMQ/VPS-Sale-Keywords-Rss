@@ -49,6 +49,12 @@ class MarketSourceTest(unittest.TestCase):
         self.assertIn("不是行情", prompt)
         self.assertIn("出售帖正文附带 NQ/TQ 测试链接不影响该出售帖", prompt)
         self.assertIn("【评测】", prompt)
+        self.assertIn("必须", prompt)
+
+    def test_history_tokens_include_region_codes(self):
+        tokens = bot._history_tokens("总价140出datawave hk 黑五 108/年付 包push")
+        self.assertIn("datawave", tokens)
+        self.assertIn("hk", tokens)
 
 
 if __name__ == "__main__":

@@ -280,6 +280,9 @@ def _history_tokens(text: str) -> set[str]:
         out.add(m.group(0))
     for m in _SPEC_RE.finditer(text or ""):
         out.add(f"{m.group(1)}c{m.group(2)}g")
+    # 地区代码也是同款机型的强特征，避免同品牌其他地区帖子把本地区测试挤掉
+    for m in re.finditer(r"(?<![a-z])(hk|sg|jp|tw|us|de|uk|fr|nl|ca|au|kr|in|br)(?![a-z])", (text or "").lower()):
+        out.add(m.group(1))
     return out
 
 
@@ -312,11 +315,21 @@ def _filter_history(rows: list[dict], title: str, source: str | None = None) -> 
             continue
         # 品牌/长英文词权重更高，型号（2c4g）次之
         score = sum(2 if len(t) >= 4 and t.isalpha() else 1 for t in hits)
+        if _is_test_report_title(row.get("title") or ""):
+            score += 1
         scored.append((score, row))
     if not scored:
         return [r for r in rows if not source or r.get("source") == source][:20]
     scored.sort(key=lambda item: -item[0])
-    return [row for _, row in scored[:20]]
+    sales = []
+    reviews = []
+    for _, row in scored:
+        if _is_test_report_title(row.get("title") or ""):
+            reviews.append(row)
+        else:
+            sales.append(row)
+    # 行情与评测都需要证据，避免大量测试报告把出售帖挤出历史
+    return sales[:12] + reviews[:8]
 
 
 def _format_history(rows: list[dict], max_chars: int = 2500) -> str:
