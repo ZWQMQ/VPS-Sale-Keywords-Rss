@@ -1401,22 +1401,20 @@ async def _resume_pass(context) -> None:
     remaining = storage.pending_deliveries()
     if not remaining:
         return
-    unsent = []
+    queued = []
     for item in remaining:
         post_key = item["post_key"]
-        if storage.is_seen(post_key):
-            # 重启发生在原帖送达后、AI 阶段结束前：只做收尾，不重发原帖
-            try:
-                await _complete_seen_delivery(context, post_key, item["post"], item["keywords"])
-            except Exception:
-                logger.exception("补完已送达帖子的 AI 阶段失败: %s", post_key)
+        if (storage.is_seen(post_key)
+                and storage.get_push_message("ai:" + post_key)
+                and not storage.notifications_ai_done(post_key)):
+            # AI 正文已冻结，由上面的端点补发流程接管，避免每轮重复分析或空转
             continue
-        unsent.append(item)
-    if not unsent:
+        queued.append(item)
+    if not queued:
         return
-    for item in unsent:
+    for item in queued:
         _delivery_pending[item["post_key"]] = (item["post_key"], item["post"], item["keywords"])
-    logger.info("从持久队列补投 %d 条", len(unsent))
+    logger.info("从持久队列补投/收尾 %d 条", len(queued))
     _start_delivery_worker(context)
 
 

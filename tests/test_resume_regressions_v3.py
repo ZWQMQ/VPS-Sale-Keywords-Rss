@@ -123,6 +123,8 @@ class ResumeRegressionTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(bot, "_deliver_notification", deliver_notification), \
                 mock.patch.object(bot, "_start_delivery_worker"):
             await bot._resume_deliveries(None)
+            self.assertIn("s:1", bot._delivery_pending)
+            await bot._drain_deliveries(None)
         analyze.assert_awaited_once()
         deliver_ai.assert_awaited_once()
         deliver_notification.assert_not_called()
