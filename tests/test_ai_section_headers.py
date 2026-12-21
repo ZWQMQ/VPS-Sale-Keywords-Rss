@@ -56,5 +56,18 @@ class ReviewSectionLayoutTest(unittest.TestCase):
         )
 
 
+class MalformedPrefixTest(unittest.TestCase):
+    def test_stray_bracket_prefix_is_removed(self):
+        raw = "【。【概况】商品：VPS\n\n【行情】2026-12-19，挂牌：https://example.com/sale"
+        fixed = ai._trim_to_section_start(ai._normalize_section_headers(raw))
+        self.assertTrue(fixed.startswith("【概况】商品：VPS"))
+        self.assertNotIn("【。", fixed)
+
+    def test_prefix_before_normal_section_is_removed(self):
+        raw = "乱码前缀【概况】商品：VPS\n\n【行情】2026-12-19，挂牌：https://example.com/sale"
+        fixed = ai._trim_to_section_start(raw)
+        self.assertTrue(fixed.startswith("【概况】"))
+
+
 if __name__ == "__main__":
     unittest.main()

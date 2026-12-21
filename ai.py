@@ -86,6 +86,7 @@ _SECTION_HEADER_RE = re.compile(
     r"(?:【\s*(概况|行情|评测)\s*】|\[\s*(概况|行情|评测)\s*\]|(概况|行情|评测))"
     r"[ \t\u3000]*(?:\*\*|__)?[ \t\u3000]*[：:]?[ \t\u3000]*"
 )
+_SECTION_START_RE = re.compile(r"【(?:概况|行情|评测)】")
 
 
 def _normalize_section_headers(text: str) -> str:
@@ -94,6 +95,15 @@ def _normalize_section_headers(text: str) -> str:
         lambda match: f"【{match.group(1) or match.group(2) or match.group(3)}】",
         text,
     )
+
+
+def _trim_to_section_start(text: str) -> str:
+    """模型偶尔输出【。等垃圾前缀，从第一个标准段标开始保留正文。"""
+    match = _SECTION_START_RE.search(text)
+    if match:
+        return text[match.start():]
+    mark_start = text.find("【")
+    return text[mark_start:] if mark_start >= 0 else text
 
 
 def _strip_boilerplate(text: str) -> str:
@@ -683,6 +693,7 @@ async def _analyze_provider(post: dict, history: str, provider: str) -> Optional
             if "<search" in content.lower() or "<query>" in content.lower():
                 raise AIAnalysisError("模型输出包含工具调用语法，无法作为分析结果")
             content = _normalize_section_headers(content)
+            content = _trim_to_section_start(content)
             mark_start = content.find("【")
             if mark_start < 0:
                 raise AIAnalysisError("模型输出缺少所需段落标记")
