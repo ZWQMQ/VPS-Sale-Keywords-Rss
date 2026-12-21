@@ -107,5 +107,45 @@ class ResumeRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(storage.get_push_message("ai:s:1"))
 
 
+    async def test_seen_orphan_finishes_ai_without_resending_post(self):
+        post = self._post()
+        storage.enqueue_delivery("s:1", post, ["kw"])
+        storage.mark_seen("s:1")
+        storage.log_notification("s:1", "1", "s", "kw", "t", "l", "", "", "sent", ai_used=False)
+        analyze = mock.AsyncMock(return_value=(post, "AI 分析"))
+        deliver_ai = mock.AsyncMock(return_value=(True, []))
+        deliver_notification = mock.AsyncMock()
+        with mock.patch.object(bot.ai, "is_enabled", return_value=True), \
+                mock.patch.object(bot.config, "AI_COMBINE_PUSH", False), \
+                mock.patch.object(bot, "_active_keywords_or_all", side_effect=lambda kws: list(kws)), \
+                mock.patch.object(bot, "_analyze_post", analyze), \
+                mock.patch.object(bot, "_deliver_ai_notification", deliver_ai), \
+                mock.patch.object(bot, "_deliver_notification", deliver_notification), \
+                mock.patch.object(bot, "_start_delivery_worker"):
+            await bot._resume_deliveries(None)
+        analyze.assert_awaited_once()
+        deliver_ai.assert_awaited_once()
+        deliver_notification.assert_not_called()
+        self.assertEqual(storage.pending_deliveries(), [])
+        self.assertTrue(storage.notifications_ai_done("s:1"))
+
+    async def test_seen_orphan_with_pending_ai_message_is_not_reanalyzed(self):
+        post = self._post()
+        storage.enqueue_delivery("s:1", post, ["kw"])
+        storage.mark_seen("s:1")
+        storage.log_notification("s:1", "1", "s", "kw", "t", "l", "", "", "sent", ai_used=False)
+        storage.ensure_push_message("ai:s:1", "h", "p", ["telegram"])
+        storage.defer_push_message("ai:s:1", 10 ** 12)
+        analyze = mock.AsyncMock()
+        with mock.patch.object(bot.ai, "is_enabled", return_value=True), \
+                mock.patch.object(bot.config, "AI_COMBINE_PUSH", False), \
+                mock.patch.object(bot, "_active_keywords_or_all", side_effect=lambda kws: list(kws)), \
+                mock.patch.object(bot, "_analyze_post", analyze), \
+                mock.patch.object(bot, "_start_delivery_worker"):
+            await bot._resume_deliveries(None)
+        analyze.assert_not_called()
+        self.assertEqual(len(storage.pending_deliveries()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

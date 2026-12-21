@@ -1310,7 +1310,10 @@ async def _drain_deliveries(context) -> None:
         _delivery_pending.clear()
         _delivery_active.update(item[0] for item in items)
         try:
+            seen = [item for item in items if storage.is_seen(item[0])]
             items = [item for item in items if not storage.is_seen(item[0])]
+            for item in seen:
+                await _complete_seen_delivery(context, item[0], item[1], item[2])
             if items:
                 await _deliver_posts(context, items)
             retry = [item for item in items if not storage.is_seen(item[0])]
@@ -1398,9 +1401,22 @@ async def _resume_pass(context) -> None:
     remaining = storage.pending_deliveries()
     if not remaining:
         return
+    unsent = []
     for item in remaining:
+        post_key = item["post_key"]
+        if storage.is_seen(post_key):
+            # 重启发生在原帖送达后、AI 阶段结束前：只做收尾，不重发原帖
+            try:
+                await _complete_seen_delivery(context, post_key, item["post"], item["keywords"])
+            except Exception:
+                logger.exception("补完已送达帖子的 AI 阶段失败: %s", post_key)
+            continue
+        unsent.append(item)
+    if not unsent:
+        return
+    for item in unsent:
         _delivery_pending[item["post_key"]] = (item["post_key"], item["post"], item["keywords"])
-    logger.info("从持久队列补投 %d 条", len(remaining))
+    logger.info("从持久队列补投 %d 条", len(unsent))
     _start_delivery_worker(context)
 
 
@@ -1572,6 +1588,62 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE, *, background_delivery:
         await _deliver_posts(context, matched_posts)
 
 
+async def _finish_pending_ai(context, post_key: str, post: dict, kws: list[str]) -> None:
+    """原帖已送达后完成该帖 AI 阶段（正常流程与重启补完共用）。"""
+    if not _active_keywords_or_all(kws):
+        logger.info("命中关键词已删除，跳过 AI 分析推送: %s", post["title"][:40])
+        storage.remove_delivery(post_key)
+        return
+    try:
+        post, ai_text = await _analyze_post(post)
+    except Exception as exc:
+        # 原帖已推送；失败原因单独推送，不记录为分析成功。
+        reason = str(exc) if isinstance(exc, ai.AIAnalysisError) else "分析准备或内部处理失败，请查看服务日志"
+        logger.error("AI 分析失败（原帖已推送）: %s", reason)
+        await _deliver_ai_notification(
+            context, post, f"❌ AI 分析失败：{reason}", post_key=post_key)
+        storage.remove_delivery(post_key)
+        return
+    if not ai_text:
+        logger.warning("[AI] 未生成分析，仅保留原帖推送: %s", post["title"][:40])
+        storage.remove_delivery(post_key)
+        return
+    ai_complete, ai_remaining = await _deliver_ai_notification(
+        context, post, ai_text, post_key=post_key)
+    if ai_complete:
+        storage.mark_notifications_ai(post_key)
+        storage.remove_delivery(post_key)
+    else:
+        # AI 正文已冻结在库里，交给补发任务，不会因为帖子离开 window 而丢
+        ai_msg = storage.get_push_message("ai:" + post_key) or {}
+        storage.defer_push_message(
+            "ai:" + post_key,
+            time.time() + _notice_delay(int(ai_msg.get("attempts", 0)) + 1))
+        logger.warning("AI 分析生成但分开推送失败，已入队补发: %s（未送达 %s）",
+                       post["title"][:40], ",".join(ai_remaining))
+
+
+async def _complete_seen_delivery(context, post_key: str, post: dict, kws: list[str]) -> None:
+    """队列中已标记已见的帖子：原帖不重发，只补 AI 收尾或清理遗留记录。"""
+    if not _active_keywords_or_all(kws):
+        logger.info("命中关键词已删除，清理已送达遗留队列: %s", post["title"][:40])
+        storage.remove_delivery(post_key)
+        storage.delete_push_message(_post_message_key(post_key, post))
+        storage.delete_push_message("ai:" + post_key)
+        return
+    if storage.notifications_ai_done(post_key):
+        storage.remove_delivery(post_key)
+        return
+    if storage.get_push_message("ai:" + post_key):
+        # AI 正文已生成，等待补发任务按端重试；这里不重复分析
+        return
+    if ai.is_enabled() and not config.AI_COMBINE_PUSH:
+        await _finish_pending_ai(context, post_key, post, kws)
+        return
+    # 合并推送或关闭 AI 时原帖送达即完成，无需保留队列
+    storage.remove_delivery(post_key)
+
+
 async def _deliver_posts(context, matched_posts: list) -> None:
     active_posts = []
     for post_key, post, kws in matched_posts:
@@ -1612,37 +1684,7 @@ async def _deliver_posts(context, matched_posts: list) -> None:
             if not delivered:
                 # 原帖还没发全：留在队列里等下一轮只补失败渠道，AI 阶段等发全再做
                 continue
-            if not _active_keywords_or_all(kws):
-                logger.info("命中关键词已删除，跳过 AI 分析推送: %s", post["title"][:40])
-                storage.remove_delivery(post_key)
-                continue
-            try:
-                post, ai_text = await _analyze_post(post)
-            except Exception as exc:
-                # 原帖已推送；失败原因单独推送，不记录为分析成功。
-                reason = str(exc) if isinstance(exc, ai.AIAnalysisError) else "分析准备或内部处理失败，请查看服务日志"
-                logger.error("AI 分析失败（原帖已推送）: %s", reason)
-                await _deliver_ai_notification(
-                    context, post, f"❌ AI 分析失败：{reason}", post_key=post_key)
-                storage.remove_delivery(post_key)
-                continue
-            if not ai_text:
-                logger.warning("[AI] 未生成分析，仅保留原帖推送: %s", post["title"][:40])
-                storage.remove_delivery(post_key)
-                continue
-            ai_complete, ai_remaining = await _deliver_ai_notification(
-                context, post, ai_text, post_key=post_key)
-            if ai_complete:
-                storage.mark_notifications_ai(post_key)
-                storage.remove_delivery(post_key)
-            else:
-                # AI 正文已冻结在库里，交给补发任务，不会因为帖子离开 window 而丢
-                ai_msg = storage.get_push_message("ai:" + post_key) or {}
-                storage.defer_push_message(
-                    "ai:" + post_key,
-                    time.time() + _notice_delay(int(ai_msg.get("attempts", 0)) + 1))
-                logger.warning("AI 分析生成但分开推送失败，已入队补发: %s（未送达 %s）",
-                               post["title"][:40], ",".join(ai_remaining))
+            await _finish_pending_ai(context, post_key, post, kws)
     else:
         for post_key, post, kws in to_send:
             if not _active_keywords_or_all(kws):

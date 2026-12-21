@@ -586,6 +586,15 @@ def mark_notifications_ai(post_key: str) -> None:
         conn.commit()
 
 
+def notifications_ai_done(post_key: str) -> bool:
+    """该帖通知是否已标记 AI 完成（用于重启后判断队列项是否只差收尾）。"""
+    with _posts_conn() as conn:
+        row = conn.execute(
+            "SELECT ai_used FROM notifications WHERE post_key = ? LIMIT 1", (post_key,)
+        ).fetchone()
+    return bool(row and row["ai_used"])
+
+
 # ── Settings（配置库） ───────────────────────────────────
 
 def get_setting(key: str) -> Optional[str]:
