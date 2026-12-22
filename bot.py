@@ -12,7 +12,7 @@ from typing import Optional
 
 from telegram import Update
 from telegram.constants import ParseMode
-from telegram.error import RetryAfter
+from telegram.error import NetworkError, RetryAfter
 from telegram.ext import ContextTypes
 
 import ai
@@ -710,6 +710,10 @@ def _record_delivery(
 async def on_error(update, context) -> None:
     """椒获命令/任务异常：记日志，并尽量告知用户，避免无任何反馈的静默失败。"""
     err = getattr(context, "error", None)
+    if update is None and isinstance(err, (NetworkError, RetryAfter)):
+        # Telegram 轮询/限流异常由 PTB 自动重试，没有“命令”失败，避免误发告警。
+        logger.warning("Telegram 轮询网络异常，稍后自动重试: %s", err)
+        return
     logger.error("命令执行异常: %s", err, exc_info=err)
     try:
         target = None
