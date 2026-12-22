@@ -19,6 +19,12 @@ class TradeIntentTest(unittest.TestCase):
             with self.subTest(title=title):
                 self.assertFalse(monitor.has_trade_intent(title))
 
+    def test_egress_words_are_not_trade_intent(self):
+        for title in ("CDT香港，你们搭配什么出口？", "出站流量怎么走", "请问香港出口IP是哪个"):
+            with self.subTest(title=title):
+                self.assertFalse(monitor.has_trade_intent(title))
+                self.assertFalse(monitor.section_allows("日常", {"trade"}, title, False))
+
     def test_real_sale_titles_still_have_trade_intent(self):
         for title in ("出绿云东京 4C4G", "溢价收 V.PS 东京", "剩余价值出 V6VPS", "绿云 4TB 转让"):
             with self.subTest(title=title):
