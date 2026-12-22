@@ -68,6 +68,23 @@ class MalformedPrefixTest(unittest.TestCase):
         fixed = ai._trim_to_section_start(raw)
         self.assertTrue(fixed.startswith("【概况】"))
 
+    def test_lone_bracket_is_rejected(self):
+        with self.assertRaises(ai.AIAnalysisError):
+            ai._validate_section_start(ai._normalize_section_headers("【"))
+
+    def test_empty_section_headers_are_removed(self):
+        fixed = ai._prune_empty_sections("【概况】商品：CloudCone VPS\n\n【行情】")
+        self.assertEqual(fixed, "【概况】商品：CloudCone VPS")
+
+    def test_normal_sections_keep_double_newline(self):
+        text = (
+            "【概况】商品：VPS\n\n"
+            "【行情】2026-12-21，挂牌：https://example.com/a\n"
+            "2026-12-20，成交：https://example.com/b\n\n"
+            "【评测】2026-12-18，测试：https://example.com/t"
+        )
+        self.assertEqual(ai._prune_empty_sections(text), text)
+
 
 if __name__ == "__main__":
     unittest.main()

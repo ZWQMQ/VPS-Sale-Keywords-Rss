@@ -102,8 +102,32 @@ def _trim_to_section_start(text: str) -> str:
     match = _SECTION_START_RE.search(text)
     if match:
         return text[match.start():]
-    mark_start = text.find("【")
-    return text[mark_start:] if mark_start >= 0 else text
+    return text
+
+
+def _validate_section_start(text: str) -> str:
+    """必须能从标准段标开始，拒绝只返回“【”之类的残缺输出。"""
+    match = _SECTION_START_RE.search(text)
+    if not match:
+        raise AIAnalysisError("模型输出缺少所需段落标记")
+    return text[match.start():]
+
+
+_SECTION_SPLIT_RE = re.compile(r"【(概况|行情|评测)】")
+
+
+def _prune_empty_sections(text: str) -> str:
+    """删除没有正文的空段标，避免出现只有【行情】这样的残段。"""
+    matches = list(_SECTION_SPLIT_RE.finditer(text))
+    if not matches:
+        return text
+    blocks = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        body = text[match.end():end].strip()
+        if body:
+            blocks.append(f"【{match.group(1)}】{body}")
+    return (chr(10) * 2).join(blocks)
 
 
 def _strip_boilerplate(text: str) -> str:
@@ -694,11 +718,7 @@ async def _analyze_provider(post: dict, history: str, provider: str) -> Optional
                 raise AIAnalysisError("模型输出包含工具调用语法，无法作为分析结果")
             content = _normalize_section_headers(content)
             content = _trim_to_section_start(content)
-            mark_start = content.find("【")
-            if mark_start < 0:
-                raise AIAnalysisError("模型输出缺少所需段落标记")
-            if mark_start > 0:
-                content = content[mark_start:]
+            content = _validate_section_start(content)
             # 企微使用纯文本，Markdown 链接转为可见的原始 URL。
             content = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", r"\1：\2", content)
             content = _strip_citation_parens(content)
@@ -710,6 +730,7 @@ async def _analyze_provider(post: dict, history: str, provider: str) -> Optional
             content = _fix_sale_price_from_title(content, str(post.get("title") or ""))
             content = _fix_premium_label(content)
             content = _layout_market(content)
+            content = _prune_empty_sections(content)
             content = _strip_tail_punct(content)
             if not content:
                 logger.warning("AI 输出清洗后为空，丢弃: %s", str(post.get("title") or "")[:40])
