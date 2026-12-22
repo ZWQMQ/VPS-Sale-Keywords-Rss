@@ -25,6 +25,29 @@ class TradeIntentTest(unittest.TestCase):
                 self.assertFalse(monitor.has_trade_intent(title))
                 self.assertFalse(monitor.section_allows("日常", {"trade"}, title, False))
 
+    def test_non_trade_single_char_words_are_not_trade_intent(self):
+        for title in (
+            "这个售后怎么处理",
+            "售前咨询一下",
+            "售票系统怎么部署",
+            "转换器推荐",
+            "转码参数怎么设置",
+            "端口转发和转接区别",
+            "文章转载来源",
+            "出现断流问题",
+            "出问题了怎么排查",
+            "节点出站速度测试",
+            "流转日志在哪里看",
+            "已售出封贴",
+        ):
+            with self.subTest(title=title):
+                self.assertFalse(monitor.has_trade_intent(title))
+
+    def test_real_sale_single_char_words_still_work(self):
+        for title in ("出售绿云东京", "售价100出绿云", "转让绿云东京", "转售一台绿云"):
+            with self.subTest(title=title):
+                self.assertTrue(monitor.has_trade_intent(title))
+
     def test_real_sale_titles_still_have_trade_intent(self):
         for title in ("出绿云东京 4C4G", "溢价收 V.PS 东京", "剩余价值出 V6VPS", "绿云 4TB 转让"):
             with self.subTest(title=title):
