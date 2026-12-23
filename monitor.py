@@ -65,9 +65,74 @@ _REPORT_SINGLE_MARKERS = (
     '硬件质量体检报告', 'IP质量体检报告', '网络质量体检报告',
 )
 
+_BENCH_HEADING_RE = re.compile(
+    r'^(?:[📊📈🧪🔧💻🎬🌐🛜#>*_`\-\s]*)(?:测评(?:报告|结果)?|测速报告|测试报告|性能测试(?:报告)?|'
+    r'Benchmark(?:\s+Report)?|YABS|SICK|NodeQuality|NQ|TQ)\s*[：:]?\s*$',
+    re.I,
+)
+_BENCH_MARKER_RE = re.compile(
+    r'Yet-Another-Bench-Script|^YABS\s*$|SICK\s*v?\d|NodeQuality(?:链接)?|TCPQuality|'
+    r'Basic System Information:|fio Disk Speed Tests|iperf3 Network Speed Tests|'
+    r'[💻🎬🌐📍]\s*(?:基本信息|IP质量|网络质量|回程路由)|'
+    r'流媒体解锁|融合怪|LemonBench|SuperBench|UnixBench|Geekbench|^NQ\s*$',
+    re.I | re.M,
+)
+_BENCH_INLINE_LABEL_RE = re.compile(
+    r'测评(?:报告|结果)?|测速报告|测试报告|性能测试(?:报告)?|'
+    r'Benchmark(?:\s+Report)?|YABS|SICK|NodeQuality',
+    re.I,
+)
+
+
+def strip_benchmark_reports(text: str) -> str:
+    """移除正文尾部附加的 YABS / SICK / NodeQuality 等测评跑分内容。"""
+    text = str(text or '')
+    if not text:
+        return ''
+    lines = text.splitlines()
+    if len(lines) <= 1:
+        # RSS 摘要常被压成单行；短句里提到 YABS/测评报告不应被误删。
+        if len(text) < 300:
+            return text
+        marker = _BENCH_MARKER_RE.search(text)
+        if not marker:
+            return text
+        marker_pos = marker.start()
+        start = marker_pos
+        for label in reversed(list(_BENCH_INLINE_LABEL_RE.finditer(text[:marker_pos]))):
+            if marker_pos - label.end() > 300:
+                break
+            start = label.start()
+        return text[:start].rstrip()
+
+    start = None
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _BENCH_HEADING_RE.match(stripped):
+            window = '\n'.join(lines[index:index + 60])
+            if _BENCH_MARKER_RE.search(window):
+                start = index
+                break
+            continue
+        if _BENCH_MARKER_RE.search(stripped):
+            start = index
+            break
+    if start is None:
+        return text
+
+    # 标记前几行通常还有“测评报告 / YABS”标题，一并截掉，避免留下孤立标题。
+    for back in range(1, min(start, 10) + 1):
+        prev = lines[start - back].strip()
+        if prev and _BENCH_HEADING_RE.match(prev):
+            start -= back
+            break
+    return '\n'.join(lines[:start]).rstrip()
+
 
 def strip_health_reports(text: str) -> str:
-    """移除 xykt / Check.Place 系列的长篇体检报告，保留正文其余内容。"""
+    """移除 xykt / Check.Place 体检报告与 YABS / SICK 等跑分内容，保留正文其余内容。"""
     text = str(text or '')
     if not text:
         return ''
@@ -77,8 +142,8 @@ def strip_health_reports(text: str) -> str:
         if positions:
             pos = min(positions)
             if _REPORT_HINT_RE.search(text[pos:]):
-                return text[:pos].rstrip()
-        return text
+                return strip_benchmark_reports(text[:pos].rstrip())
+        return strip_benchmark_reports(text)
 
     out = []
     i = 0
@@ -107,7 +172,7 @@ def strip_health_reports(text: str) -> str:
             continue
         out.append(line)
         i += 1
-    return '\n'.join(out).strip()
+    return strip_benchmark_reports('\n'.join(out).strip())
 
 
 # 版块别名：不同订阅源对同一版块用不同写法，统一归一到 canonical
