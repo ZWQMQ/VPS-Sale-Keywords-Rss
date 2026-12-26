@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import html
 import logging
+import health
 import re
 import time
 from datetime import datetime, timedelta
@@ -156,6 +157,29 @@ def _webhook_targets() -> dict[str, dict]:
     return {_webhook_target_id(hook): hook for hook in hooks}
 
 
+def _split_utf8_bytes(text: str, limit: int = 4000) -> list[str]:
+    """按 UTF-8 字节上限切分正文，避免截断中文或丢失尾部内容。"""
+    if limit <= 0 or len(text.encode("utf-8")) <= limit:
+        return [text]
+    chunks: list[str] = []
+    current: list[str] = []
+    used = 0
+    for char in str(text):
+        size = len(char.encode("utf-8"))
+        if current and used + size > limit:
+            chunks.append("".join(current))
+            current = []
+            used = 0
+        if size > limit:
+            # 仅在极小 limit 下可能发生，避免永远无法推进。
+            continue
+        current.append(char)
+        used += size
+    if current or not chunks:
+        chunks.append("".join(current))
+    return chunks
+
+
 def _active_targets() -> list[str]:
     """当前开启的推送目标：telegram 加每个 webhook 端点（端点级独立记账）。"""
     targets = []
@@ -181,8 +205,24 @@ async def _send_to_target(context, target: str, html_text: str, plain_text: str)
     if hook is None:
         # 端点已从配置删除：视为不必再送，避免永远卡在队列里
         return True
-    result = await webhook.send_all(plain_text, hooks=[hook])
-    return any(result.values())
+    # 企业微信 markdown_v2 限制正文为 4096 字节。分片发送保留完整正文，
+    # 只有所有分片都成功时才把该端点记为完成，失败端点会在下一轮单独重试。
+    chunks = _split_utf8_bytes(plain_text, 4000) if hook.get("type") == "wecom" else [plain_text]
+    for chunk in chunks:
+        result = await webhook.send_all(chunk, hooks=[hook])
+        if not any(result.values()):
+            return False
+    return True
+
+
+async def _attempt(context, target, html_text, plain_text):
+    try:
+        ok = await _send_to_target(context, target, html_text, plain_text)
+    except Exception as exc:
+        logger.error('投递异常 %s %s', target, type(exc).__name__)
+        ok = False
+    health.failures[target] = 0 if ok else health.failures.get(target, 0) + 1
+    return ok
 
 
 async def _deliver_message(context, message_key: str,
@@ -196,7 +236,7 @@ async def _deliver_message(context, message_key: str,
         return False, list(targets)
     for target in [t for t in msg["targets"] if t not in msg["done"]]:
         try:
-            ok = await _send_to_target(context, target, html_text, plain_text)
+            ok = await _attempt(context, target, msg["html_text"], msg["plain_text"])
         except Exception as exc:  # 单个目标异常不能拖垮其它目标
             logger.error("推送目标 %s 异常: %s", target, exc)
             ok = False
@@ -986,7 +1026,7 @@ async def cmd_sources(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     lines = ["<b>订阅源</b>\n"]
     for s in config.SOURCES:
         state = "✅" if s.get("enabled") else "⏸"
-        lines.append(f"{state} <b>{_esc(s['name'])}</b>（<code>{_esc(s['key'])}</code>）\n   {_esc(s['feed_url'])}")
+        lines.append(f"{state} <b>{_esc(s['name'])}</b>（<code>{_esc(s['key'])}</code>）\n   {_esc(health.describe(s['key']))}")
     await _reply(update, "\n".join(lines), parse_mode=ParseMode.HTML)
 
 
@@ -1212,7 +1252,7 @@ async def cmd_testhook(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def _send_source_alert(context, src, count):
     name = str(src.get("name") or src.get("key") or "")
-    url = str(src.get("feed_url") or "")
+    url = health.describe(src['key'])
     nl = chr(10)
     tg = "⚠️ <b>" + _esc(name) + " 连续拉取失败 " + str(count) + " 次</b>" + nl + nl + "数据源：" + url
     pl = "⚠️ " + name + " 连续拉取失败 " + str(count) + " 次" + nl + nl + "数据源：" + url
@@ -1269,6 +1309,7 @@ async def poll_rss(context: ContextTypes.DEFAULT_TYPE) -> None:
     _poll_busy = True
     try:
         await _poll_once(context, background_delivery=True)
+        health.heartbeat()
     finally:
         _poll_busy = False
         try:
@@ -1295,7 +1336,9 @@ async def _fetch_source_entries(src: dict, keywords: list) -> list[dict]:
     )
     if need_global:
         return await monitor.fetch_source(src)
-    slugs = {monitor.source_slug(key, cat) for cat in cats} - {None}
+    slugs = {monitor.source_slug(key, cat, src) for cat in cats}
+    if not slugs or None in slugs:
+        raise ValueError('category_slugs 映射不完整')
     batches = await asyncio.gather(*(monitor.fetch_source(src, slug) for slug in sorted(slugs)))
     return [entry for batch in batches for entry in batch]
 
@@ -1320,7 +1363,8 @@ async def _drain_deliveries(context) -> None:
                 await _complete_seen_delivery(context, item[0], item[1], item[2])
             if items:
                 await _deliver_posts(context, items)
-            retry = [item for item in items if not storage.is_seen(item[0])]
+            retry = [item for item in items if not storage.is_seen(item[0])
+                     and not storage.get_push_message("overflow:" + item[0])]
             for item in retry:
                 _delivery_pending.setdefault(item[0], item)
             if retry:
@@ -1328,7 +1372,7 @@ async def _drain_deliveries(context) -> None:
         except (Exception, asyncio.CancelledError) as exc:
             # Retain undispatched entries even if they leave the next feed window.
             for item in items:
-                if not storage.is_seen(item[0]):
+                if not storage.is_seen(item[0]) and not storage.get_push_message("overflow:" + item[0]):
                     _delivery_pending.setdefault(item[0], item)
             if isinstance(exc, asyncio.CancelledError):
                 raise
@@ -1341,6 +1385,8 @@ async def _drain_deliveries(context) -> None:
 async def _resume_deliveries(context) -> None:
     """补发：先按端点补齐半途失败的消息，再处理还没发完的帖子。"""
     global _resume_busy
+    if storage.get_setting("paused") == "true":
+        return
     if _poll_busy or _resume_busy or _delivery_pending or _delivery_active:
         return
     _resume_busy = True
@@ -1359,7 +1405,7 @@ async def _resume_pass(context) -> None:
         logger.warning("读取待发送队列失败: %s", exc)
     for msg in storage.pending_push_messages(time.time()):
         key = msg["message_key"]
-        if key.startswith("post:") or key.startswith("ai:"):
+        if key.startswith(("post:", "ai:", "overflow:")):
             delivery_key = key.split(":", 1)[1]
             if delivery_key in pending_keywords and not _active_keywords_or_all(pending_keywords[delivery_key]):
                 logger.info("命中关键词已删除，取消补发消息: %s", delivery_key)
@@ -1372,7 +1418,7 @@ async def _resume_pass(context) -> None:
                 storage.remove_delivery(key[3:])
                 logger.error("AI 补发超过上限 %d 次，放弃: %s", max_attempts, key[3:])
             else:
-                post_key = key[5:] if key.startswith("post:") else key
+                post_key = key.split(":", 1)[1] if key.startswith(("post:", "overflow:")) else key
                 storage.mark_seen(post_key)
                 storage.remove_delivery(post_key)
                 logger.error("推送补发超过上限 %d 次，放弃: %s", max_attempts, post_key)
@@ -1380,12 +1426,12 @@ async def _resume_pass(context) -> None:
             continue
         for target in [t for t in msg["targets"] if t not in msg["done"]]:
             try:
-                ok = await _send_to_target(context, target, msg["html_text"], msg["plain_text"])
+                ok = await _attempt(context, target, msg["html_text"], msg["plain_text"])
             except Exception as exc:
                 logger.error("补发目标 %s 异常: %s", target, exc)
                 ok = False
             if not ok:
-                break
+                continue
             storage.mark_push_target(key, target)
         fresh = storage.get_push_message(key)
         if fresh and all(t in fresh["done"] for t in fresh["targets"]):
@@ -1394,6 +1440,12 @@ async def _resume_pass(context) -> None:
                 storage.remove_delivery(key[3:])
                 storage.delete_push_message(key)
                 logger.info("AI 补发成功: %s", key[3:])
+            elif key.startswith("overflow:"):
+                # 溢出汇总按帖子冻结，成功后只清理该帖该段，不触碰其它段。
+                post_key = key.split(":", 1)[1]
+                storage.mark_seen(post_key)
+                storage.remove_delivery(post_key)
+                storage.delete_push_message(key)
             # post: 消息已全部送达时保留记录，交给投递 worker 做收尾
             # （标记已见 / 继续 AI 阶段）；这里删记录会让队列把整帖重发一遍
         else:
@@ -1408,6 +1460,13 @@ async def _resume_pass(context) -> None:
     queued = []
     for item in remaining:
         post_key = item["post_key"]
+        summary = storage.get_push_message('overflow:' + post_key)
+        if summary:
+            if set(summary['targets']) <= set(summary['done']):
+                storage.mark_seen(post_key)
+                storage.remove_delivery(post_key)
+                storage.delete_push_message(summary['message_key'])
+            continue
         if (storage.is_seen(post_key)
                 and storage.get_push_message("ai:" + post_key)
                 and not storage.notifications_ai_done(post_key)):
@@ -1500,17 +1559,19 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE, *, background_delivery:
             else:
                 for e in fetched:
                     entries[f"{key}:{e['post_id']}"] = e
+            health.record(key, count=len(fetched))
             if key in _alerted_sources:
                 prev_count = _alerted_sources.pop(key)
-                await _send_source_recovery(context, src, prev_count)
+                context.application.create_task(_send_source_recovery(context, src, prev_count))
             _rss_fail_count[key] = 0
         except Exception as exc:
-            logger.error("[%s] 拉取失败: %s: %s", key, type(exc).__name__, exc)
+            health.record(key, error=exc)
+            logger.error("[%s] 拉取失败 %s", key, health.describe(key))
             _rss_fail_count[key] = _rss_fail_count.get(key, 0) + 1
             fc = _rss_fail_count[key]
             if fc >= config.RSS_FAIL_ALERT_THRESHOLD and key not in _alerted_sources:
                 _alerted_sources[key] = fc
-                await _send_source_alert(context, src, fc)
+                context.application.create_task(_send_source_alert(context, src, fc))
 
     if not entries:
         if background_delivery:
@@ -1550,14 +1611,15 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE, *, background_delivery:
             storage.mark_seen(post_key)
             logger.info("黑名单跳过 [%s]: %s", blocked_by, post["title"][:40])
             continue
-        haystack = post["title"] + " " + monitor.strip_links(post.get("summary") or "")
+        clean_title = monitor.strip_links(post.get('title') or '')
+        haystack = clean_title + ' ' + monitor.strip_links(post.get('summary') or '')
         matched = []
         for kw in keywords:
             if kw["source"] and kw["source"] != post["source"]:
                 continue
             allowed = source_categories.get(post["source"])
             if not monitor.section_allows(
-                post.get("category"), allowed, post.get("title") or "",
+                post.get("category"), allowed, clean_title,
                 source_section_feed.get(post["source"], False),
             ):
                 continue
@@ -1714,36 +1776,44 @@ async def _deliver_posts(context, matched_posts: list) -> None:
     if overflow:
         header = ("⚠️ 本轮命中 " + str(len(matched_posts)) + " 条，已推 "
                   + str(sent) + " 条，其余 " + str(len(overflow)) + " 条汇总：")
-        # 每段保留对应帖子，逐段记录结果，失败段不会覆盖成功段或被成功段掩盖。
-        chunks = []
-        buf = header
-        chunk_posts = []
-        for item in overflow:
-            post_key, post, kws = item
-            kw_str = " ".join(_esc(k) for k in kws)
-            line = "• " + kw_str + " — " + _esc(post["title"]) + " " + _esc(post["link"])
-            if buf and len(buf) + len(line) + 1 > 3500:
-                chunks.append((buf, chunk_posts))
-                buf = ""
-                chunk_posts = []
-            buf = (buf + chr(10) + line) if buf else line
-            chunk_posts.append(item)
-        if buf:
-            chunks.append((buf, chunk_posts))
-        for chunk, items in chunks:
-            targets = _active_targets()
-            ok_targets = []
+        # 每帖冻结单行，首发按段合并。重试仅补发对应端点缺少的行。
+        groups = []
+        rows = []
+        used = len(header.encode())
+        targets = _active_targets()
+        for post_key, post, kws in overflow:
+            if not targets:
+                _record_delivery(post_key, post, kws, True, False)
+                continue
+            storage.enqueue_delivery(post_key, post, kws)
+            title = ' '.join(kws)[:160] + ' — ' + post['title'][:400]
+            line = '• ' + title + ' ' + post['link'][:400]
+            size = len(line.encode()) + 1
+            if rows and used + size > 3900:
+                groups.append(rows)
+                rows = []
+                used = len(header.encode())
+            msg = storage.ensure_push_message('overflow:' + post_key, _esc(line), line, targets)
+            rows.append((post_key, post, kws, msg))
+            used += size
+        if rows:
+            groups.append(rows)
+        for rows in groups:
             for target in targets:
-                try:
-                    if await _send_to_target(context, target, chunk, html.unescape(chunk)):
-                        ok_targets.append(target)
-                except Exception as exc:
-                    logger.error("汇总分段推送目标 %s 异常: %s", target, exc)
-            delivered = bool(targets) and len(ok_targets) == len(targets)
-            if not delivered:
-                missing = [t for t in targets if t not in ok_targets]
-                logger.error("汇总分段推送未全部送达，%d 条（缺 %s）", len(items), ",".join(missing))
-            for post_key, post, kws in items:
-                _record_delivery(post_key, post, kws, delivered, False)
+                due = [msg for *_, msg in rows if target in msg['targets'] and target not in msg['done']]
+                if not due:
+                    continue
+                text = header + chr(10) + chr(10).join(msg['plain_text'] for msg in due)
+                if await _attempt(context, target, _esc(text), text):
+                    for msg in due:
+                        storage.mark_push_target(msg['message_key'], target)
+            for post_key, post, kws, msg in rows:
+                key = msg['message_key']
+                fresh = storage.get_push_message(key)
+                if set(fresh['targets']) <= set(fresh['done']):
+                    _record_delivery(post_key, post, kws, True, False)
+                    storage.delete_push_message(key)
+                else:
+                    storage.defer_push_message(key, time.time() + _notice_delay(1))
 
     logger.info("轮询完成 — 推送 %d，汇总 %d", sent, len(overflow))

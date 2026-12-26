@@ -87,6 +87,11 @@ class DeliverMessageTest(_Base):
 
 
 class DeliveryQueueTest(_Base):
+    def setUp(self):
+        super().setUp()
+        # 历史补发夹具需要存在活动关键词，否则恢复逻辑会按已删除规则清理队列。
+        storage.add_keyword("kw1")
+
     def test_queue_survives_and_clears(self):
         storage.enqueue_delivery("s:1", {"title": "t"}, ["kw1"])
         storage.enqueue_delivery("s:1", {"title": "t"}, ["kw1"])

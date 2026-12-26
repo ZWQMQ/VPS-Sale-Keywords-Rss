@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 import html
+import io
 import logging
 import re
 import time
+import asyncio
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import Any, Optional
 
 import aiohttp
 import feedparser
+import regex as regex_module
 
+import config
 from config import SOURCES
 
 logger = logging.getLogger(__name__)
@@ -29,6 +34,32 @@ _SCRIPT_RE = re.compile(r"(?is)<(script|style)\b.*?</\1>")
 _BLOCK_RE = re.compile(r"(?i)</?(?:p|div|br|li|tr|h[1-6]|blockquote)\b[^>]*>")
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
+
+_SESSION: Optional[aiohttp.ClientSession] = None
+_REQUEST_LIMIT = asyncio.Semaphore(8)
+
+
+def _timeout_seconds() -> float:
+    try:
+        return float(getattr(config, "RSS_TIMEOUT", 30))
+    except (TypeError, ValueError):
+        return 30.0
+
+
+async def _get_session() -> aiohttp.ClientSession:
+    global _SESSION
+    if _SESSION is None or _SESSION.closed:
+        connector = aiohttp.TCPConnector(ttl_dns_cache=300, use_dns_cache=True)
+        _SESSION = aiohttp.ClientSession(connector=connector, cookie_jar=aiohttp.DummyCookieJar())
+    return _SESSION
+
+
+async def close_session() -> None:
+    """Close the shared HTTP session. Safe to call more than once."""
+    global _SESSION
+    session, _SESSION = _SESSION, None
+    if session is not None and not session.closed:
+        await session.close()
 
 
 # NodeSeek 版块中文名
@@ -220,11 +251,13 @@ def is_known_category(value) -> bool:
     return canonical_category(value) is not None
 
 
-def source_slug(source_key: str, canonical):
+def source_slug(source_key: str, canonical, source: Optional[dict[str, Any]] = None):
     """把 canonical 翻译成该源接受的参数值；不支持则返回 None。"""
     if canonical is None:
         return None
-    mapping = _SOURCE_SLUGS.get(source_key)
+    source = source or get_source(source_key)
+    mapping = (source or {}).get("category_slugs") if source else None
+    mapping = mapping or _SOURCE_SLUGS.get(source_key)
     if not mapping:
         return None
     return mapping.get(canonical)
@@ -252,11 +285,35 @@ def _extract_post_id(entry: dict, kind: str) -> Optional[str]:
         m = pat.search(candidate)
         if m:
             return kind + ":" + m.group(1)
-    return raw_id or link or None
+    if raw_id:
+        return raw_id
+    # Keep the historical fallback key while removing volatile tracking params.
+    if link:
+        try:
+            parts = urlsplit(link)
+            query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                     if not (k.lower().startswith("utm_") or k.lower() in {"fbclid", "gclid", "ref"})]
+            return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+        except Exception:
+            return link
+    return None
 
 
 def _parse_entries(raw: str, source: dict[str, Any]) -> list[dict]:
-    feed = feedparser.parse(raw)
+    if raw is None:
+        raise ValueError("RSS payload is empty")
+    if isinstance(raw, bytes):
+        payload = raw
+    else:
+        payload = str(raw).encode("utf-8", "replace")
+    # Passing a string to feedparser can make it interpret the value as a filename.
+    feed = feedparser.parse(io.BytesIO(payload))
+    if getattr(feed, "bozo", False):
+        exc = getattr(feed, "bozo_exception", None)
+        if not isinstance(exc, feedparser.CharacterEncodingOverride):
+            raise ValueError(f'Invalid feed ({type(exc).__name__})')
+    if not feed.version.startswith(('rss', 'atom')):
+        raise ValueError("Invalid RSS payload")
     kind = source.get("kind", "generic")
     entries: list[dict] = []
     for entry in feed.entries:
@@ -265,7 +322,12 @@ def _parse_entries(raw: str, source: dict[str, Any]) -> list[dict]:
             continue
 
         tags = entry.get("tags") or []
-        cat = tags[0].get("term", "") if tags else ""
+        cat = ""
+        for tag in tags:
+            term = tag.get("term", "") if isinstance(tag, dict) else str(tag)
+            if is_known_category(term):
+                cat = term
+                break
 
         raw_summary = entry.get("summary") or ""
         if not raw_summary:
@@ -290,6 +352,8 @@ def _parse_entries(raw: str, source: dict[str, Any]) -> list[dict]:
                 "published": entry.get("published", "") or entry.get("updated", ""),
             }
         )
+    if feed.entries and not entries:
+        raise ValueError('No usable entry identifiers')
     return entries
 
 
@@ -301,9 +365,9 @@ async def fetch_source(
     url = source["feed_url"]
     if category and source.get("category_param"):
         sep = "&" if "?" in url else "?"
-        url = f"{url}{sep}category={category}"
+        url += sep + urlencode({'category': category})
 
-    timeout = aiohttp.ClientTimeout(total=30)
+    timeout = aiohttp.ClientTimeout(total=_timeout_seconds())
     headers = dict(_HEADERS)
     try:
         from urllib.parse import urlparse
@@ -312,13 +376,15 @@ async def fetch_source(
     except Exception:
         pass
 
-    async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-        async with session.get(url) as resp:
+    session = await _get_session()
+    async with _REQUEST_LIMIT:
+        async with session.get(url, headers=headers, timeout=timeout) as resp:
             if resp.status != 200:
-                raise aiohttp.ClientError(f"HTTP {resp.status} from {url}")
-            raw = await resp.text()
+                resp.raise_for_status()
+                raise aiohttp.ClientError(f"HTTP {resp.status}")
+            raw = await resp.read()
 
-    return _parse_entries(raw, source)
+    return await asyncio.to_thread(_parse_entries, raw, source)
 
 
 _NODELOC_TOPIC_RE = re.compile(r"https?://(?:www\.)?nodeloc\.com/t/([0-9]+)")
@@ -410,10 +476,11 @@ async def fetch_topic_content(post: dict, max_chars: int = 4000) -> Optional[str
     if cached and now - cached[0] < _TOPIC_CONTENT_CACHE_TTL:
         text = cached[1]
     else:
-        timeout = aiohttp.ClientTimeout(total=15)
+        timeout = aiohttp.ClientTimeout(total=min(15.0, _timeout_seconds()))
         try:
-            async with aiohttp.ClientSession(headers=dict(_HEADERS), timeout=timeout) as session:
-                async with session.get(url) as resp:
+            session = await _get_session()
+            async with _REQUEST_LIMIT:
+                async with session.get(url, headers=dict(_HEADERS), timeout=timeout) as resp:
                     if resp.status != 200:
                         logger.warning("正文抓取 HTTP %s: %s", resp.status, url)
                         return None
@@ -434,7 +501,7 @@ async def fetch_topic_content(post: dict, max_chars: int = 4000) -> Optional[str
     return text
 
 _URL_START_RE = re.compile(r"https?://|www\.", re.I)
-_URL_STOP_RE = re.compile(r"[ \t\r\n\u4e00-\u9fff<>）)】」》]")
+_URL_STOP_RE = re.compile(r"[\s\u4e00-\u9fff<>）)】」》，。！？；、,]")
 
 
 def strip_links(text: str) -> str:
@@ -457,9 +524,11 @@ def strip_links(text: str) -> str:
 
 def matches(title: str, keyword: str, match_mode: str = "substring") -> bool:
     if match_mode == "regex":
+        if len(keyword or "") > 512 or len(title or "") > 200_000:
+            return False
         try:
-            return bool(re.search(keyword, title, re.IGNORECASE))
-        except re.error:
+            return bool(regex_module.search(keyword, title, regex_module.IGNORECASE, timeout=0.05))
+        except (regex_module.error, TimeoutError):
             logger.warning("Invalid regex %r — treated as no-match", keyword)
             return False
     hay = (title or "").lower()
@@ -470,6 +539,22 @@ def matches(title: str, keyword: str, match_mode: str = "substring") -> bool:
         # 同时把 . _ @ - 当作词内字符，避免 cc 命中 q10.cc.cd 这类邮箱/域名
         return re.search(r"(?<![a-z0-9._@-])" + re.escape(kw) + r"(?![a-z0-9._@-])", hay) is not None
     return kw in hay
+
+
+def validate_rule(keyword: str, match_mode: str = "substring") -> None:
+    """Validate a keyword rule and raise ValueError for unsafe or invalid input."""
+    keyword = str(keyword or "")
+    if not keyword.strip():
+        raise ValueError("keyword must not be empty")
+    if len(keyword) > 512:
+        raise ValueError("keyword is too long")
+    if match_mode not in {"substring", "regex"}:
+        raise ValueError("unsupported match_mode")
+    if match_mode == "regex":
+        try:
+            regex_module.compile(keyword)
+        except regex_module.error as exc:
+            raise ValueError(f"invalid regex: {exc}") from exc
 
 
 _TRADE_INTENT_RE = re.compile(
@@ -532,8 +617,8 @@ def is_blacklisted(post: dict, blacklist: list[dict]) -> Optional[str]:
     正文也参与匹配，但单字中文（如「收」）只看标题：
     正文里的「接收方」「回收」这类词会把正常出售帖误杀。
     """
-    title = post.get("title") or ""
-    body = title + " " + (post.get("summary") or "")
+    title = strip_links(post.get("title") or "")
+    body = strip_links(title + " " + (post.get("summary") or ""))
     for rule in blacklist:
         if not rule.get("enabled", True):
             continue

@@ -1,5 +1,8 @@
 """RSShub 入口：装配 storage、Telegram Application、轮询任务。"""
 import logging
+import asyncio
+import monitor
+import health
 
 from telegram.ext import Application, CommandHandler
 
@@ -20,10 +23,21 @@ def _setup_logging() -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
+async def shutdown(app):
+    tasks = list(bot._source_fetch_tasks.values())
+    bot._source_fetch_tasks.clear()
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await monitor.close_session()
+
+
 def main() -> None:
     _setup_logging()
     log = logging.getLogger(__name__)
 
+    config.validate()
+    health.start()
     storage.init_db()
     backfilled = storage.backfill_feed_items_from_notifications()
     retention = archive.parse_retention(config.ARCHIVE_RETENTION)
@@ -40,6 +54,7 @@ def main() -> None:
 
     app = (
         Application.builder()
+        .post_shutdown(shutdown)
         .token(config.TELEGRAM_BOT_TOKEN)
         .connect_timeout(15)
         .read_timeout(30)
@@ -85,6 +100,7 @@ def main() -> None:
 
     # 溢价榜：每 60 秒看一眼是否到点，到点才发
     app.job_queue.run_repeating(rank.tick, interval=60, first=20, name="rank_tick")
+    app.job_queue.run_repeating(health.check_resources, interval=300, first=90, name='resource_watch')
 
     log.info("Bot 启动 — user_id=%d  间隔=%ds", config.ALLOWED_USER_ID, config.POLL_INTERVAL)
     app.run_polling(drop_pending_updates=True)

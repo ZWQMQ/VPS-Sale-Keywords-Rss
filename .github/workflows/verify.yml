@@ -1,0 +1,24 @@
+name: RSS verification
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [dev]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m compileall -q . && touch .env && docker compose config -q
+      - run: docker build -t rss-test .
+      - run: docker run --rm --network none -v "$PWD/tests:/app/tests:ro" rss-test python -m unittest discover -s tests
+      - run: docker run --rm --network none rss-test python -c 'import main,config,health,storage; config.validate(); storage.init_db(); health.heartbeat(); assert health.healthy()'
+      - run: python -m pip install pip-audit && pip-audit --no-deps --disable-pip -r requirements.lock

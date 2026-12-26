@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -136,7 +136,7 @@ def init_db(allow_legacy: bool = False) -> None:
     # WAL：读写不互斥，避免 15s 轮询写入与归档/范围查询抢整库锁
     for path in (config.DATABASE_PATH, config.POSTS_DB_PATH):
         try:
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.commit()
         except sqlite3.DatabaseError:
@@ -165,6 +165,8 @@ def add_keyword(
     category: Optional[str] = None,
     match_mode: str = "substring",
 ) -> bool:
+    from monitor import validate_rule
+    validate_rule(keyword, match_mode)
     with _conn() as conn:
         existing = conn.execute(
             """SELECT 1 FROM keywords
@@ -251,6 +253,8 @@ def add_blacklist(
     keyword = (keyword or "").strip()
     if not keyword:
         return False
+    from monitor import validate_rule
+    validate_rule(keyword, match_mode)
     with _conn() as conn:
         existing = conn.execute(
             """SELECT 1 FROM blacklist

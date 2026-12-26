@@ -20,6 +20,8 @@ class ResumeRegressionTests(unittest.IsolatedAsyncioTestCase):
         config.DATABASE_PATH = os.path.join(self.tmp.name, "cfg.db")
         config.POSTS_DB_PATH = os.path.join(self.tmp.name, "posts.db")
         storage.init_db()
+        # 恢复队列会复查关键词，夹具必须包含仍启用的规则。
+        storage.add_keyword("kw")
         bot._delivery_pending.clear()
         bot._delivery_active.clear()
         bot._resume_busy = False
