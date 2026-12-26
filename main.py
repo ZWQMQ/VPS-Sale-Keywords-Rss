@@ -81,6 +81,7 @@ def main() -> None:
     app.add_handler(CommandHandler("testhook", bot.cmd_testhook))
     app.add_handler(CommandHandler(["push", "tg", "webhook"], bot.cmd_push))
     app.add_handler(CommandHandler("ai", bot.cmd_ai))
+    app.add_handler(CommandHandler("combine", bot.cmd_combine))
     app.add_handler(CommandHandler("aitest", bot.cmd_aitest))
     app.add_handler(CommandHandler("analyze", bot.cmd_analyze))
     app.add_handler(CommandHandler("rank", rank.cmd_rank))

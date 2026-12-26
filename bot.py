@@ -484,6 +484,12 @@ def _build_notification(post: dict, matched_keywords: list[str], ai_text: Option
         f"🔗 {_esc(post['link'])}"
     )
     body = _summary_text(post, _TELEGRAM_FULLTEXT_MAX_CHARS)
+    if body and ai_text:
+        # Reserve Telegram space for the analysis before rendering HTML.
+        available = 4050 - len((html.unescape(text) + ai_text).encode('utf-16-le')) // 2
+        if len(body.encode('utf-16-le')) > 2 * available:
+            body = (body.encode('utf-16-le')[:2 * (available - 1)].decode('utf-16-le', 'ignore') + '…'
+                    if available > 1 else '')
     if body:
         text += f"\n\n📝 {_telegram_html_body(body)}"
     if ai_text:
@@ -812,6 +818,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/rank — 溢价榜（on/off/now）\n\n"
         "<b>AI</b>\n"
         "/ai — AI 配置与主备状态\n"
+        "/combine [on/off] — 查看或切换 RSS 与 AI 合并推送\n"
         "/aitest [primary|backup] — 测试模型分析\n"
         "/analyze &lt;标题&gt; — 手工试分析",
         parse_mode=ParseMode.HTML,
@@ -1030,6 +1037,30 @@ async def cmd_sources(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await _reply(update, "\n".join(lines), parse_mode=ParseMode.HTML)
 
 
+def _combine_enabled():
+    saved = storage.get_setting('ai_combine_push')
+    return config.AI_COMBINE_PUSH if saved is None else saved == 'true'
+
+
+def _combine_label():
+    return '合并（等待 AI 后一起发）' if _combine_enabled() else '分开（先原帖，后 AI）'
+
+
+async def cmd_combine(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    args = [arg.lower() for arg in (context.args or [])]
+    if args and args not in (['on'], ['off']):
+        await _reply(update, '用法：/combine 查询，/combine on 合并，/combine off 分开')
+        return
+    if args:
+        storage.set_setting('ai_combine_push', 'true' if args == ['on'] else 'false')
+    note = '新入队的帖子使用此设置。' if args else '/combine on 合并，/combine off 分开。'
+    if not ai.is_enabled():
+        note += '当前未启用 AI，仅发送原帖。'
+    await _reply(update, f'RSS 与 AI 推送方式：{_combine_label()}\n{note}')
+
+
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         return
@@ -1051,6 +1082,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         "<b>运行状态</b>\n\n"
         f"运行：{'⏸ 已暂停' if paused else '✅ 正常'}\n"
         f"轮询：{config.POLL_INTERVAL}s\n"
+        f"RSS 与 AI：{_combine_label()}\n"
         f"订阅源：{len([s for s in config.SOURCES if s.get('enabled')])} 个\n"
         f"关键词：{len(enabled)}/{len(kws)} 启用\n"
         f"通知历史：{history_count} 条\n"
@@ -1192,7 +1224,7 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"超时：{config.AI_TIMEOUT}s\n"
         f"最大输出：{config.AI_MAX_TOKENS} tokens\n"
         f"失败时仍推送：{'是' if config.AI_FALLBACK_NOTIFY else '否'}\n"
-        f"推送方式：{'合并' if config.AI_COMBINE_PUSH else '分开（先原帖，后 AI）'}\n"
+        f"推送方式：{_combine_label()}（/combine）\n"
         f"当前使用：{'备用模型' if ai.active_provider() == 'backup' else '主模型'}\n"
         f"备用模型：{_esc(config.AI_BACKUP_MODEL) if ai.backup_configured() else '未配置'}\n"
         f"主模型恢复检查：{config.AI_HEALTH_INTERVAL} 秒（使用备用时）",
@@ -1643,7 +1675,9 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE, *, background_delivery:
     logger.info("轮询 — 推送 %d 条", len(matched_posts))
 
     if background_delivery:
+        combine = _combine_enabled()
         for item in matched_posts:
+            item[1]['_combine'] = combine
             # 先落库再发：崩在发送中途也能在重启后补
             storage.enqueue_delivery(item[0], item[1], item[2])
             _delivery_pending[item[0]] = item
@@ -1701,7 +1735,7 @@ async def _complete_seen_delivery(context, post_key: str, post: dict, kws: list[
     if storage.get_push_message("ai:" + post_key):
         # AI 正文已生成，等待补发任务按端重试；这里不重复分析
         return
-    if ai.is_enabled() and not config.AI_COMBINE_PUSH:
+    if ai.is_enabled() and not (post['_combine'] if '_combine' in post else _combine_enabled()):
         await _finish_pending_ai(context, post_key, post, kws)
         return
     # 合并推送或关闭 AI 时原帖送达即完成，无需保留队列
@@ -1728,11 +1762,14 @@ async def _deliver_posts(context, matched_posts: list) -> None:
     overflow = matched_posts[cap:]
 
     sent = 0
-    if ai.is_enabled() and not config.AI_COMBINE_PUSH:
+    default_mode = _combine_enabled()
+    split = [row for row in to_send if ai.is_enabled() and not row[1].get('_combine', default_mode)]
+    combined = [row for row in to_send if not ai.is_enabled() or row[1].get('_combine', default_mode)]
+    if split:
         # 分开推送：先把所有原帖发出去并落库，再逐条补 AI，避免 AI 慢拖住后面的原帖。
         # 原帖先 mark_seen，即使 AI 阶段异常/重启也不会重复推送。
         pending: list[tuple] = []
-        for post_key, post, kws in to_send:
+        for post_key, post, kws in split:
             delivered, remaining = await _deliver_notification(
                 context, post, kws, None, post_key=post_key)
             if delivered:
@@ -1749,8 +1786,8 @@ async def _deliver_posts(context, matched_posts: list) -> None:
                 # 原帖还没发全：留在队列里等下一轮只补失败渠道，AI 阶段等发全再做
                 continue
             await _finish_pending_ai(context, post_key, post, kws)
-    else:
-        for post_key, post, kws in to_send:
+    if combined:
+        for post_key, post, kws in combined:
             if not _active_keywords_or_all(kws):
                 logger.info("命中关键词已删除，取消推送: %s", post["title"][:40])
                 storage.mark_seen(post_key)
