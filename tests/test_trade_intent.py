@@ -53,6 +53,32 @@ class TradeIntentTest(unittest.TestCase):
             with self.subTest(title=title):
                 self.assertTrue(monitor.has_trade_intent(title))
 
+    def test_taxi_nickname_is_not_trade_intent(self):
+        """“出租车”是 TAXI 的中文昵称，不代表出售；不能因此放行非交易区帖子。"""
+        for title in (
+            "NQ  出租车taxi la only v6",
+            "出租车TAXI la only v6  TQ➕测速",
+            "出租车新机 6刀年付 v6only",
+        ):
+            with self.subTest(title=title):
+                self.assertFalse(monitor.has_trade_intent(title))
+                self.assertFalse(monitor.section_allows("review", {"trade"}, title, False))
+                self.assertFalse(monitor.section_allows("测评", {"trade"}, title, False))
+
+    def test_taxi_nickname_still_allowed_when_title_has_sale_intent(self):
+        for title in (
+            "跟风70出 出租车 TAXI v6 only 6刀/年 带共享V4",
+            "【出鸡】原价push出一个出租车Taxi 年付 30刀/年",
+        ):
+            with self.subTest(title=title):
+                self.assertTrue(monitor.has_trade_intent(title))
+                self.assertTrue(monitor.section_allows("review", {"trade"}, title, False))
+
+    def test_taxi_nickname_still_matches_keyword_but_gate_rejects_review(self):
+        title = "NQ  出租车taxi la only v6"
+        self.assertTrue(monitor.matches(title, "taxi"))
+        self.assertFalse(monitor.section_allows("review", {"trade"}, title, False))
+
 
 if __name__ == "__main__":
     unittest.main()
