@@ -9,6 +9,27 @@ import monitor  # noqa: E402
 
 
 class TradeIntentTest(unittest.TestCase):
+    def test_daily_premium_discussions(self):
+        for title in (
+            '最近鸡荒？绿云，hosthatch 溢价好猛！',
+            '绿云软银22222内存翻倍款现在大概溢价多少？',
+            '绿元GreenCloud Storage-0.5TB三年付翻倍版  现在溢价多少',
+            'CCS 3核4G 60G硬盘   年付21U   洛杉矶机器，现在大概溢价多少啊，？？我有一台准备把服务迁移到日本绿云，',
+            '没想到，买的溢价最高的机器居然是RN',
+            '最近RN怎么溢价这么猛，都溢价一两百',
+            '绿云溢价 500 元，合理吗？',
+        ):
+            with self.subTest(title=title):
+                self.assertFalse(monitor.has_trade_intent(title))
+                self.assertFalse(monitor.section_allows('daily', {'trade'}, title, False))
+                self.assertTrue(monitor.section_allows('trade', {'trade'}, title, False))
+
+    def test_premium_with_explicit_trade_action(self):
+        for title in ('溢价400出绿云', '绿云溢价转让', '溢价 200 元卖绿云', '溢价收 V.PS 东京'):
+            with self.subTest(title=title):
+                self.assertTrue(monitor.section_allows('日常', {'trade'}, title, False))
+        self.assertEqual(monitor.is_blacklisted({'title':'溢价收绿云'}, [{'keyword':'收'}]), '收')
+
     def test_network_relay_is_not_trade_intent(self):
         title = "阿里云59一年的200兆服务器想拿来做sharkode中转，可行吗？？？"
         self.assertFalse(monitor.has_trade_intent(title))
