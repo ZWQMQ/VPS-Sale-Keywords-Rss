@@ -7,3 +7,18 @@ services:
     env_file: .env
     volumes:
       - ./data:/app/data
+    mem_limit: 384m
+    cpus: 0.75
+    pids_limit: 128
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os,sys,sqlite3; p='/app/data/rsshub.db'; sys.exit(0 if os.path.isfile(p) and sqlite3.connect(p, timeout=2).execute('PRAGMA quick_check').fetchone()[0] == 'ok' else 1)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
