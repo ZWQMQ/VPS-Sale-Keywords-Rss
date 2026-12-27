@@ -557,6 +557,22 @@ def validate_rule(keyword: str, match_mode: str = "substring") -> None:
             raise ValueError(f"invalid regex: {exc}") from exc
 
 
+_TEST_REPORT_TITLE_RE = re.compile(
+    r"(?:^|[\[【(（\s])(?:TQ|NQ)(?:[\]】)）\s/+&]|$)"
+    r"|NodeQuality|TCPQuality|TQ\s*测试|NQ\s*测试|晚高峰复测|(?:测速|测试|测评)报告|留档",
+    re.I,
+)
+_SALE_OR_BUY_RE = re.compile(r"出(?!乎|价)|售|卖|转(?!发)|收", re.I)
+
+
+def is_test_report_title(title: str) -> bool:
+    """NQ/TQ/NodeQuality 等测试报告不是出售帖；出售帖附带测试链接则仍保留。"""
+    text = title or ""
+    if not _TEST_REPORT_TITLE_RE.search(text):
+        return False
+    return _SALE_OR_BUY_RE.search(text) is None
+
+
 _TRADE_INTENT_RE = re.compile(
     r"出(?!口|站|现|发|行|差|门|国|境|错|问题|故障|入|网|流|墙|版|处|租)"
     r"|售(?!后|前|票)"
@@ -601,6 +617,12 @@ _BUY_TO_ME_RE = re.compile(
     r"|(?:出|卖|转|转让|转手|转售)(?:我|俺)(?:一|个|台|款|条|只|把|枚|张|两|几|部|辆|份|波|[吗么嘛呗吧])"
 )
 
+# 英文求购：LowEndTalk 的 Service Transfers 属于交易分区，[WTB] 必须单独拦截。
+_WTB_EN_RE = re.compile(
+    r"(?<![A-Za-z])WTB(?![A-Za-z])|\bwant(?:ed|ing)?\s+to\s+buy\b|\blooking\s+to\s+buy\b",
+    re.I,
+)
+
 
 def is_buy_inquiry(title: str) -> bool:
     """标题是求购/询卖（问别人有没有出某物，或喊话让对方出给自己），不是出售帖。"""
@@ -608,7 +630,8 @@ def is_buy_inquiry(title: str) -> bool:
     if (_BUY_INQUIRY_STRONG_RE.search(text)
             or _BUY_INQUIRY_WHO_RE.search(text)
             or _BUY_INQUIRY_END_RE.search(text)
-            or _BUY_TO_ME_RE.search(text)):
+            or _BUY_TO_ME_RE.search(text)
+            or _WTB_EN_RE.search(text)):
         return True
     # “有出…吗/有人出…吗/有老哥要出…吗”：弱引导词还须带问句或求联系/报价的语气。
     return bool(_BUY_INQUIRY_WEAK_RE.search(text)
@@ -618,7 +641,8 @@ def is_buy_inquiry(title: str) -> bool:
 def has_trade_intent(title: str) -> bool:
     """标题是否带明显的出售/转让特征；已售罄/都出出去了/没出等回顾表述不算。"""
     text = title or ""
-    if _COMPLETED_SALE_RE.search(text) or is_buy_inquiry(text):
+    if (_COMPLETED_SALE_RE.search(text) or is_buy_inquiry(text)
+            or is_test_report_title(text)):
         return False
     return _TRADE_INTENT_RE.search(text) is not None
 

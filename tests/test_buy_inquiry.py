@@ -36,6 +36,10 @@ class BuyInquiryTest(unittest.TestCase):
             "shandun de 9929，有大佬摸完不用的，出给我摸摸",
             "DMIT的LAX.AS3.Pro.Pocket有人要放生的吗？可否转给我呢😄",
             "有大佬出我一台绿云vds吗",
+            "[WTB] Greencloud VPS in Hanoi-Vietnam Location",
+            "WTB: Akile HKLite 1C1G",
+            "Want to buy Greencloud VPS in Hanoi",
+            "Looking to buy Akile HKLite One",
         ):
             with self.subTest(title=title):
                 self.assertTrue(monitor.is_buy_inquiry(title))
@@ -82,6 +86,10 @@ class BuyInquiryTest(unittest.TestCase):
             with self.subTest(category=cat):
                 self.assertFalse(monitor.section_allows(cat, {"trade"}, "有出绿云vds的吗", False))
                 self.assertFalse(monitor.section_allows(cat, None, "有出绿云vds的吗", True))
+        # LowEndTalk 的 Service Transfers 映射到 trade，英文 WTB 也要拦。
+        self.assertFalse(monitor.section_allows(
+            "Service Transfers", {"trade"}, "[WTB] Greencloud VPS in Hanoi-Vietnam Location", False
+        ))
 
     def test_seller_asking_for_buyers_is_still_a_sale(self):
         # 卖家反问“有人要吗/有收的吗”是在找买家，不是求购问句。
