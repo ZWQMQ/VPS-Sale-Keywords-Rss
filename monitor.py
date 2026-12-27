@@ -594,14 +594,21 @@ _BUY_INQUIRY_WHO_RE = re.compile(
 _BUY_INQUIRY_END_RE = re.compile(_ASK_SELL_VERB + r"(?:的)?\s*(?:吗|么|嘛|没|不)\s*[？?]?\s*$")
 _BUY_QUESTION_CUE_RE = re.compile(r"[吗？?]|(?:[么嘛]|[不没])\s*[？?]?\s*$")
 _BUY_CONTACT_CUE_RE = re.compile(r"(?:联系|私信|私聊|滴滴|带价|报价|开价|出价|报个价|来报|来聊|pm|dd)", re.I)
+# 直接向自己喊话：“吃灰的可以出给我”“可否转给我呢”“出我一台”都是在求购，
+# 不是本人在卖；但“出我自用的绿云”这种“我”作定语的出售帖不算。
+_BUY_TO_ME_RE = re.compile(
+    r"(?:出|卖|转|转让|转手|转售|匀|让)给(?:我|俺|偶)"
+    r"|(?:出|卖|转|转让|转手|转售)(?:我|俺)(?:一|个|台|款|条|只|把|枚|张|两|几|部|辆|份|波|[吗么嘛呗吧])"
+)
 
 
 def is_buy_inquiry(title: str) -> bool:
-    """标题是求购/询卖问句（问别人有没有出某物），不是出售帖。"""
+    """标题是求购/询卖（问别人有没有出某物，或喊话让对方出给自己），不是出售帖。"""
     text = title or ""
     if (_BUY_INQUIRY_STRONG_RE.search(text)
             or _BUY_INQUIRY_WHO_RE.search(text)
-            or _BUY_INQUIRY_END_RE.search(text)):
+            or _BUY_INQUIRY_END_RE.search(text)
+            or _BUY_TO_ME_RE.search(text)):
         return True
     # “有出…吗/有人出…吗/有老哥要出…吗”：弱引导词还须带问句或求联系/报价的语气。
     return bool(_BUY_INQUIRY_WEAK_RE.search(text)

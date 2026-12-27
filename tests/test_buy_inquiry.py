@@ -30,6 +30,12 @@ class BuyInquiryTest(unittest.TestCase):
             "有没有卖阿里云日本cdt的已经开好了的。",
             "有出Apple美区礼品卡的大佬么",
             "没人出大盘鸡吗",
+            "联通有什么快乐鸡啊    cdt、aws不要推荐，我嫌麻烦，推荐一下美西/亚太，吃灰的可以出给我",
+            "担心DMIT 瓦工放货掉价的可以出给我，持币溢价收MALIBU，MEGABOX，瓦工阿姆斯特丹",
+            "[收机]10r 收v6vps v6 0.6刀月付 账单 不想续费的可以出给我",
+            "shandun de 9929，有大佬摸完不用的，出给我摸摸",
+            "DMIT的LAX.AS3.Pro.Pocket有人要放生的吗？可否转给我呢😄",
+            "有大佬出我一台绿云vds吗",
         ):
             with self.subTest(title=title):
                 self.assertTrue(monitor.is_buy_inquiry(title))
@@ -52,6 +58,8 @@ class BuyInquiryTest(unittest.TestCase):
             "已经买了，刚收的绿云vds，还没出问题",
             "还有两台，出完即止",
             "【出】DMIT LAX.AS3.Pro.TINY 年付，剩余 368 天，明盘 950（还没出）",
+            "出我自用的绿云vps，100元",
+            "出我闲置的绿云vps，需要的联系",
         ):
             with self.subTest(title=title):
                 self.assertFalse(monitor.is_buy_inquiry(title))
