@@ -1644,6 +1644,10 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE, *, background_delivery:
             logger.info("黑名单跳过 [%s]: %s", blocked_by, post["title"][:40])
             continue
         clean_title = monitor.strip_links(post.get('title') or '')
+        if monitor.is_buy_inquiry(clean_title):
+            storage.mark_seen(post_key)
+            logger.info("求购问句跳过: %s", clean_title[:40])
+            continue
         haystack = clean_title + ' ' + monitor.strip_links(post.get('summary') or '')
         matched = []
         for kw in keywords:

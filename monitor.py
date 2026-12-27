@@ -561,7 +561,7 @@ _TRADE_INTENT_RE = re.compile(
     r"出(?!口|站|现|发|行|差|门|国|境|错|问题|故障|入|网|流|墙|版|处|租)"
     r"|售(?!后|前|票)"
     r"|(?<!中|流)转(?!发|换|码|接|向|存|圈|载|播|区|网|链|录|身|弯|折|盘)"
-    # 单独提到溢价只是行情信息。出、售、转由上面的分支识别，求购仍交给黑名单过滤。
+    # 单独提到溢价只是行情信息。出、售、转由上面的分支识别，求购仍交给黑名单和 is_buy_inquiry 过滤。
     r"|溢价\s*(?:[+＋]?\s*\d+(?:\.\d+)?\s*(?:元|刀|rmb|r)?\s*)?(?:求收|收(?!入|费|款)|卖)"
     r"|push|到期|剩余价值|折价|售价|清仓|甩卖",
     re.I,
@@ -572,16 +572,54 @@ _COMPLETED_SALE_RE = re.compile(
 )
 
 
+# ── 求购/询卖问句 ─────────────────────────────────────────
+# “有出绿云vds的吗”“taxi 有人出5刀/月这款吗”是在问别人卖不卖，不是卖家在出。
+# 只认交易动词；排除“出问题/出教程/出过问题/出路”等常见非交易搭配。
+_ASK_SELL_VERB = (
+    r"(?:出售|"
+    r"出(?!口|站|现|发|行|差|门|国|境|错|问题|故障|入|网|流|墙|版|处|租|过|路|面|品|演|镜|炉|血|局|钱|头|什|啥|账)|"
+    r"卖|转让|转手|转售|出手|出货)"
+)
+_BUY_INQUIRY_TAIL = (
+    r"(?:(?:个|位|名)?(?:哪位|哪个|哪些|谁|人|大佬|老哥|兄弟|老铁|朋友|坛友|群友|mjj|MJJ|老板|佬们|佬))?"
+    r"(?:要|想|愿意|打算|准备|肯)?(?:在)?"
+    + _ASK_SELL_VERB
+)
+_BUY_INQUIRY_STRONG_RE = re.compile(r"(?<!没)(?:有没有|有木有|有没|有无|可有)" + _BUY_INQUIRY_TAIL)
+_BUY_INQUIRY_WEAK_RE = re.compile(r"(?<!没)(?:(?:还)?有|没人|没有人|没大佬|没有大佬|没老哥|没兄弟)" + _BUY_INQUIRY_TAIL)
+_BUY_INQUIRY_WHO_RE = re.compile(
+    r"(?:哪位|哪个|哪一位)(?:大佬|老哥|兄弟|朋友|坛友|群友|老板)?(?:要|想|愿意|打算)?(?:在)?"
+    + _ASK_SELL_VERB
+)
+_BUY_INQUIRY_END_RE = re.compile(_ASK_SELL_VERB + r"(?:的)?\s*(?:吗|么|嘛|没|不)\s*[？?]?\s*$")
+_BUY_QUESTION_CUE_RE = re.compile(r"[吗？?]|(?:[么嘛]|[不没])\s*[？?]?\s*$")
+_BUY_CONTACT_CUE_RE = re.compile(r"(?:联系|私信|私聊|滴滴|带价|报价|开价|出价|报个价|来报|来聊|pm|dd)", re.I)
+
+
+def is_buy_inquiry(title: str) -> bool:
+    """标题是求购/询卖问句（问别人有没有出某物），不是出售帖。"""
+    text = title or ""
+    if (_BUY_INQUIRY_STRONG_RE.search(text)
+            or _BUY_INQUIRY_WHO_RE.search(text)
+            or _BUY_INQUIRY_END_RE.search(text)):
+        return True
+    # “有出…吗/有人出…吗/有老哥要出…吗”：弱引导词还须带问句或求联系/报价的语气。
+    return bool(_BUY_INQUIRY_WEAK_RE.search(text)
+                and (_BUY_QUESTION_CUE_RE.search(text) or _BUY_CONTACT_CUE_RE.search(text)))
+
+
 def has_trade_intent(title: str) -> bool:
     """标题是否带明显的出售/转让特征；已售罄/都出出去了/没出等回顾表述不算。"""
     text = title or ""
-    if _COMPLETED_SALE_RE.search(text):
+    if _COMPLETED_SALE_RE.search(text) or is_buy_inquiry(text):
         return False
     return _TRADE_INTENT_RE.search(text) is not None
 
 
 def section_allows(post_category, allowed, title: str, section_feed: bool) -> bool:
-    """源锁定版块时，允许非目标版块中带出售特征的帖子参与匹配。"""
+    """源锁定版块时，允许非目标版块中带出售特征的帖子参与匹配；求购问句一律跳过。"""
+    if is_buy_inquiry(title):
+        return False
     if allowed is None:
         return True
     cat = canonical_category(post_category or "")
