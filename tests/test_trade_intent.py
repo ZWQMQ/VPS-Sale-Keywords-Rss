@@ -9,6 +9,16 @@ import monitor  # noqa: E402
 
 
 class TradeIntentTest(unittest.TestCase):
+    def test_launch_news_is_not_a_sale(self):
+        for title in ('[快讯]nobrand将推出神秘的g8三网优化jp/sg', 'NoBrand 推出 G8 新套餐'):
+            with self.subTest(title=title):
+                self.assertTrue(monitor.matches(title, 'nobrand'))
+                self.assertFalse(monitor.has_trade_intent(title))
+                self.assertFalse(monitor.section_allows('info', {'trade'}, title, False))
+        for title in ('出一台 NoBrand G8', 'NoBrand 推出 G8，转让旧款 G7', '出刚推出的 NoBrand G8'):
+            with self.subTest(title=title):
+                self.assertTrue(monitor.section_allows('info', {'trade'}, title, False))
+
     def test_daily_premium_discussions(self):
         for title in (
             '最近鸡荒？绿云，hosthatch 溢价好猛！',
