@@ -17,7 +17,6 @@ from telegram.error import NetworkError, RetryAfter
 from telegram.ext import ContextTypes
 
 import ai
-import digest
 import archive
 import config
 import monitor
@@ -805,7 +804,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/push — 查看通道状态\n"
         "/push tg on|off — 开关 Telegram 推送\n"
         "/push hook on|off — 开关 Webhook 推送\n\n"
-        "/rank — 溢价榜（on/off/now）\n/digest — 每日日报（now/on/off）\n\n"
+        "/rank — 溢价榜（on/off/now）\n\n"
         "<b>AI</b>\n"
         "/ai — AI 配置与主备状态\n"
         "/combine [on/off] — 查看或切换 RSS 与 AI 合并推送\n"
@@ -1862,38 +1861,3 @@ async def _deliver_posts(context, matched_posts: list) -> None:
                     storage.defer_push_message(key, time.time() + _notice_delay(1))
 
     logger.info("轮询完成 — 推送 %d，汇总 %d", sent, len(overflow))
-
-async def cmd_digest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _authorized(update):
-        return
-    args = [a.strip().lower() for a in (context.args or [])]
-    if not args:
-        st = digest.status()
-        await _reply(update, f"日报：{'开启' if st['enabled'] else '关闭'}\n时间：{st['time']}\n窗口：{st['start']:%m-%d %H:%M} ～ {st['end']:%m-%d %H:%M}\n帖子：{st['count']}\n本窗口：{'已推送' if st['done'] else '未推送'}\n用法：/digest now、/digest on、/digest off")
-        return
-    if args[0] in ('on', 'off') and len(args) == 1:
-        digest.set_enabled(args[0] == 'on')
-        await _reply(update, f"✅ 每日日报已{'开启' if args[0] == 'on' else '关闭'}")
-        return
-    if args[0] != 'now':
-        await _reply(update, "用法：/digest 查看，/digest now 立即推送，/digest on|off 开关")
-        return
-    start, end = digest.window()
-    key = digest._setting_key(start, end)
-    storage.set_setting(key, "0")
-    msg = await _reply(update, "⏳ 正在生成日报，按每批 500 帖处理…")
-    try:
-        result = await digest.build(start, end)
-        if not result:
-            await _reply(update, "ℹ️ 本窗口日报已经推送过，或正在生成中")
-            return
-        ok, remaining = await _deliver_message(context, "digest:" + start.isoformat(), result["html"], result["plain"])
-        if ok:
-            storage.set_setting(key, "1")
-            await _reply(update, f"✅ 日报已推送：{result['total']} 帖，{result['batches']} 批")
-        else:
-            storage.set_setting(key, "0")
-            await _reply(update, f"⚠️ 日报已生成但部分目标失败：{', '.join(remaining)}")
-    except Exception as exc:
-        logger.exception("手动日报失败")
-        await _reply(update, f"❌ 日报生成失败：{type(exc).__name__}")
