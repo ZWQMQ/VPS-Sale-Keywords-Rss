@@ -120,7 +120,7 @@ SUMMARY_ENABLED: bool = _bool("SUMMARY_ENABLED", True)
 SUMMARY_MAX_CHARS: int = _number("SUMMARY_MAX_CHARS", "200", 0)
 
 # 每日帖子摘要
-DIGEST_ENABLED: bool = _bool("DIGEST_ENABLED", True)
+DIGEST_ENABLED: bool = _bool("DIGEST_ENABLED", False)
 DIGEST_TIME: str = os.getenv("DIGEST_TIME", "19:00").strip()
 DIGEST_BATCH_SIZE: int = _number("DIGEST_BATCH_SIZE", "500", 1, 5000)
 DIGEST_MAX_POSTS: int = _number("DIGEST_MAX_POSTS", "5000", 1, 20000)
