@@ -182,32 +182,45 @@ def _layout_link_items(body: str) -> list[str]:
     return items
 
 
+_SOURCE_DATE = re.compile(r"^(?:[-*•]|\d+[.)、])?\s*(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})(?!\d)")
+
+
+def _recent_sources(items: list[str]) -> list[str]:
+    today = datetime.fromisoformat(_today())
+
+    def published(item):
+        match = _SOURCE_DATE.match(item)
+        if match:
+            try:
+                date = datetime(*map(int, match.groups()))
+                if date <= today:
+                    return date
+            except ValueError:
+                pass
+        return datetime.min
+
+    unique = {}
+    for item in sorted(items, key=published, reverse=True):
+        url = _URL_RE.search(item)
+        if item:
+            unique.setdefault(url.group() if url else item, item)
+    return list(unique.values())[:3]
+
+
 def _layout_market(text: str) -> str:
-    """行情多条分行；评测段保持独立，每条测试报告一行。"""
-    if _MARKET_MARK not in text:
+    """合并重复栏目，行情和评测分别按发布日期保留最多三条。"""
+    parts = re.split(r"(【行情】|【评测】)", text)
+    if len(parts) == 1:
         return text
-    idx = text.find(_MARKET_MARK)
-    overview = text[:idx].rstrip()
-    head = (overview + "\n\n" if overview else "") + _MARKET_MARK
-    body = text[idx + len(_MARKET_MARK) :]
-    review_body = None
-    review_idx = body.find(_REVIEW_MARK)
-    if review_idx >= 0:
-        review_body = body[review_idx + len(_REVIEW_MARK) :]
-        body = body[:review_idx]
-    items = _layout_link_items(body)
-    out = head
-    if items:
-        out += items[0]
-        if len(items) > 1:
-            out += chr(10) + chr(10).join(items[1:])
-    if review_body is not None:
-        review_items = _layout_link_items(review_body)
-        if review_items:
-            out += "\n\n" + _REVIEW_MARK + review_items[0]
-            if len(review_items) > 1:
-                out += chr(10) + chr(10).join(review_items[1:])
-    return out
+    sections = {_MARKET_MARK: [], _REVIEW_MARK: []}
+    for mark, body in zip(parts[1::2], parts[2::2]):
+        sections[mark].extend(_layout_link_items(body))
+    out = [parts[0].rstrip()] if parts[0].strip() else []
+    for mark, items in sections.items():
+        selected = _recent_sources(items)
+        if selected:
+            out.append(mark + "\n".join(selected))
+    return "\n\n".join(out)
 
 
 def _strip_tail_punct(text: str) -> str:
@@ -738,7 +751,10 @@ async def _analyze_provider(post: dict, history: str, provider: str) -> Optional
     payload = {
         "model": model,
         "messages": [
-            {"role": "system", "content": config.AI_SYSTEM_PROMPT},
+            {"role": "system", "content": config.AI_SYSTEM_PROMPT + (
+                "\n【行情】和【评测】各最多3条，优先同款近30天资料，近期不足可参考更早的可靠资料，禁止凑数。"
+                "每条以来源发布日期 YYYY-MM-DD 开头，按日期从新到旧排列，链接去重，一条一行。无法核实日期时不要编造。"
+            )},
             {"role": "user", "content": _build_user_prompt(post, fx, _today(), history)},
         ],
         "temperature": config.AI_TEMPERATURE,
