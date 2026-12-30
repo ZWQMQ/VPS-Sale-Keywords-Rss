@@ -1649,6 +1649,8 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE, *, background_delivery:
                 post_cat = monitor.canonical_category(post["category"])
                 if kw_cat != post_cat:
                     continue
+            if monitor.exclude_trade_report(allowed, post.get("category"), clean_title):
+                continue
             if not monitor.section_allows(
                 post.get("category"), allowed, clean_title,
                 source_section_feed.get(post["source"], False),

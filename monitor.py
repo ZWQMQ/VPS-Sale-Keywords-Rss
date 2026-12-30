@@ -651,6 +651,13 @@ def has_trade_intent(title: str) -> bool:
     return _TRADE_INTENT_RE.search(text) is not None
 
 
+def exclude_trade_report(allowed, category, title: str) -> bool:
+    """交易源的测评版和明确测试报告不参与直接匹配或 AI 复判。"""
+    return allowed == {"trade"} and (
+        canonical_category(category or "") == "review" or is_test_report_title(title)
+    )
+
+
 def section_allows(post_category, allowed, title: str, section_feed: bool) -> bool:
     """源锁定版块时，允许非目标版块中带出售特征的帖子参与匹配；求购问句一律跳过。"""
     if is_buy_inquiry(title):
