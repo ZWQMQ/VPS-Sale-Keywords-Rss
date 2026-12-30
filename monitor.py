@@ -608,6 +608,8 @@ _BUY_INQUIRY_WHO_RE = re.compile(
     + _ASK_SELL_VERB
 )
 _BUY_INQUIRY_END_RE = re.compile(_ASK_SELL_VERB + r"(?:的)?\s*(?:吗|么|嘛|没|不)\s*[？?]?\s*$")
+_BUY_INQUIRY_HISTORY_RE = re.compile(r"(?:有没有|有无|是否有|曾经有).{0,24}(?:放出过|卖过|转让过)|放出过.{0,24}(?:这款|这台|这个|那款|那台)", re.I)
+_BUY_INQUIRY_PRICE_RE = re.compile(r"(?:多少|多少钱|几钱).{0,12}(?:能|可以|才|可)?(?:收|收到|买到|拿到)|(?:能|可以|才|可)收(?:到|得)多少", re.I)
 _BUY_QUESTION_CUE_RE = re.compile(r"[吗？?]|(?:[么嘛]|[不没])\s*[？?]?\s*$")
 _BUY_CONTACT_CUE_RE = re.compile(r"(?:联系|私信|私聊|滴滴|带价|报价|开价|出价|报个价|来报|来聊|pm|dd)", re.I)
 # 直接向自己喊话：“吃灰的可以出给我”“可否转给我呢”“出我一台”都是在求购，
@@ -630,6 +632,8 @@ def is_buy_inquiry(title: str) -> bool:
     if (_BUY_INQUIRY_STRONG_RE.search(text)
             or _BUY_INQUIRY_WHO_RE.search(text)
             or _BUY_INQUIRY_END_RE.search(text)
+            or _BUY_INQUIRY_HISTORY_RE.search(text)
+            or _BUY_INQUIRY_PRICE_RE.search(text)
             or _BUY_TO_ME_RE.search(text)
             or _WTB_EN_RE.search(text)):
         return True

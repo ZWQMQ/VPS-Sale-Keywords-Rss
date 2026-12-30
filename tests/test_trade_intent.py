@@ -9,6 +9,18 @@ import monitor  # noqa: E402
 
 
 class TradeIntentTest(unittest.TestCase):
+    def test_discussion_and_price_questions_are_not_sales(self):
+        for title in (
+            '各位大佬，绿云到底有没有放出过日本软银的1313鸡',
+            '绿云今年出那个3.2刀年付多少能收到？',
+            '绿云这款多少钱能收到？',
+        ):
+            with self.subTest(title=title):
+                self.assertTrue(monitor.is_buy_inquiry(title))
+                self.assertFalse(monitor.has_trade_intent(title))
+                self.assertFalse(monitor.section_allows('日常', {'trade'}, title, False))
+        self.assertFalse(monitor.is_buy_inquiry('请问多久能收到通知？'))
+
     def test_launch_news_is_not_a_sale(self):
         for title in ('[快讯]nobrand将推出神秘的g8三网优化jp/sg', 'NoBrand 推出 G8 新套餐'):
             with self.subTest(title=title):
