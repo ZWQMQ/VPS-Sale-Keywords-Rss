@@ -86,7 +86,7 @@ def main() -> None:
     app.add_handler(CommandHandler("aitest", bot.cmd_aitest))
     app.add_handler(CommandHandler("analyze", bot.cmd_analyze))
     app.add_handler(CommandHandler("rank", rank.cmd_rank))
-    app.add_handler(CommandHandler(["digest", "disgest"], bot.cmd_digest))
+    app.add_handler(CommandHandler("digest", bot.cmd_digest))
     app.add_error_handler(bot.on_error)
 
     app.job_queue.run_repeating(
