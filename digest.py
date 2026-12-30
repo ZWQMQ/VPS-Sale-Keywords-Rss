@@ -106,7 +106,11 @@ async def build(start, end):
         final = await _call(final_prompt, 2600)
         header = f"📊 <b>RSSHUB 每日摘要</b>\n窗口：{start:%Y-%m-%d %H:%M} ～ {end:%Y-%m-%d %H:%M}\n帖子：{total}｜批次：{len(notes)}"
         plain = f"RSSHUB 每日摘要\n窗口：{start:%Y-%m-%d %H:%M} ～ {end:%Y-%m-%d %H:%M}\n帖子：{total}｜批次：{len(notes)}\n\n{final}"
-        return {"start":start, "end":end, "total":total, "batches":len(notes), "html":header + "\n\n" + _telegram_body(final), "plain":plain, "text":final}
+        telegram_text = _telegram_body(final)
+        # Telegram 单条消息上限约 4096 字符，给 HTML 标记和窗口标题留出余量。
+        if len(telegram_text) > 2400:
+            telegram_text = telegram_text[:2390].rstrip() + "…"
+        return {"start":start, "end":end, "total":total, "batches":len(notes), "html":header + "\n\n" + telegram_text, "plain":plain, "text":final}
     finally:
         _BUSY = False
 
