@@ -251,6 +251,10 @@ AI_MAX_INPUT_CHARS: int = _number("AI_MAX_INPUT_CHARS", "4000", 0)
 AI_HISTORY_DAYS: int = _number("AI_HISTORY_DAYS", "180", 0)
 # 单次历史查询最多取多少行，避免范围过大拖慢分析
 AI_HISTORY_MAX_ROWS: int = _number("AI_HISTORY_MAX_ROWS", "5000", 1)
+# 非目标版块的关键词命中，仅在规则无法判定时交给轻量 AI 分类
+AI_TRADE_GATE_ENABLED: bool = _bool("AI_TRADE_GATE_ENABLED", True)
+AI_TRADE_GATE_CONFIDENCE: float = _number("AI_TRADE_GATE_CONFIDENCE", "0.75", 0, 1, float)
+AI_TRADE_GATE_MAX_TOKENS: int = _number("AI_TRADE_GATE_MAX_TOKENS", "120", 32, 1000)
 
 AI_SYSTEM_PROMPT: str = os.getenv("AI_SYSTEM_PROMPT", "").strip() or (
     "你是VPS/账号交易帖分析助手。只依据帖子正文、给定历史RSS记录和可核实来源，简洁输出【概况】和【行情】两段；有可靠测试报告时可再附【评测】段，不要开场白或结论。"

@@ -1639,22 +1639,34 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE, *, background_delivery:
             continue
         haystack = clean_title + ' ' + monitor.strip_links(post.get('summary') or '')
         matched = []
+        gate_candidates = []
         for kw in keywords:
             if kw["source"] and kw["source"] != post["source"]:
                 continue
             allowed = source_categories.get(post["source"])
-            if not monitor.section_allows(
-                post.get("category"), allowed, clean_title,
-                source_section_feed.get(post["source"], False),
-            ):
-                continue
             if kw["category"]:
                 kw_cat = monitor.canonical_category(kw["category"])
                 post_cat = monitor.canonical_category(post["category"])
                 if kw_cat != post_cat:
                     continue
+            if not monitor.section_allows(
+                post.get("category"), allowed, clean_title,
+                source_section_feed.get(post["source"], False),
+            ):
+                if monitor.matches(haystack, kw["keyword"], kw["match_mode"]):
+                    gate_candidates.append(kw)
+                continue
             if monitor.matches(haystack, kw["keyword"], kw["match_mode"]):
                 matched.append(kw["keyword"])
+        if not matched and gate_candidates and config.AI_TRADE_GATE_ENABLED and ai.is_enabled():
+            classification = await ai.classify_trade_post(post)
+            label = classification.get("label")
+            confidence = float(classification.get("confidence") or 0)
+            if label == "trade" and confidence >= config.AI_TRADE_GATE_CONFIDENCE:
+                matched = [kw["keyword"] for kw in gate_candidates]
+                logger.info("AI 交易门禁放行 %.2f: %s", confidence, clean_title[:60])
+            else:
+                logger.info("AI 交易门禁拦截 %s %.2f: %s", label, confidence, clean_title[:60])
         if matched:
             matched_posts.append((post_key, post, matched))
         else:
