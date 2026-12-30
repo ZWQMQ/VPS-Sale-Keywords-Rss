@@ -10,6 +10,7 @@ import archive
 import bot
 import config
 import rank
+import digest
 import storage
 
 
@@ -85,6 +86,7 @@ def main() -> None:
     app.add_handler(CommandHandler("aitest", bot.cmd_aitest))
     app.add_handler(CommandHandler("analyze", bot.cmd_analyze))
     app.add_handler(CommandHandler("rank", rank.cmd_rank))
+    app.add_handler(CommandHandler("digest", bot.cmd_digest))
     app.add_error_handler(bot.on_error)
 
     app.job_queue.run_repeating(
@@ -101,6 +103,7 @@ def main() -> None:
 
     # 溢价榜：每 60 秒看一眼是否到点，到点才发
     app.job_queue.run_repeating(rank.tick, interval=60, first=20, name="rank_tick")
+    app.job_queue.run_repeating(digest.tick, interval=60, first=30, name="digest_tick")
     app.job_queue.run_repeating(health.check_resources, interval=300, first=90, name='resource_watch')
 
     log.info("Bot 启动 — user_id=%d  间隔=%ds", config.ALLOWED_USER_ID, config.POLL_INTERVAL)
