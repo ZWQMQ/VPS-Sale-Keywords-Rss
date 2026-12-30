@@ -1,6 +1,6 @@
 """每日 19:00 帖子摘要，按批次调用 AI 并保证窗口幂等。"""
 from __future__ import annotations
-import asyncio, json, logging, re
+import asyncio, json, logging, re, html
 from datetime import datetime, timedelta, timezone
 import aiohttp
 import ai, config, storage
@@ -35,6 +35,15 @@ def status():
     start, end = window()
     return {"enabled": enabled(), "time": config.DIGEST_TIME, "start": start, "end": end,
             "done": storage.get_setting(_setting_key(start, end)) == "1", "count": storage.count_feed_items(start.isoformat(), end.isoformat())}
+
+def _telegram_body(text: str) -> str:
+    """将 AI Markdown 转成 Telegram 可接受的简化 HTML。"""
+    value = html.escape(str(text or ""), quote=False)
+    value = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", value)
+    value = re.sub(r"(?m)^#{1,3}\s+", "", value)
+    value = re.sub(r"`([^`]+)`", r"<code>\1</code>", value)
+    return value
+
 
 def _trim(text, limit):
     text = str(text or "").replace("\x00", " ").strip()
@@ -97,7 +106,7 @@ async def build(start, end):
         final = await _call(final_prompt, 2600)
         header = f"📊 <b>RSSHUB 每日摘要</b>\n窗口：{start:%Y-%m-%d %H:%M} ～ {end:%Y-%m-%d %H:%M}\n帖子：{total}｜批次：{len(notes)}"
         plain = f"RSSHUB 每日摘要\n窗口：{start:%Y-%m-%d %H:%M} ～ {end:%Y-%m-%d %H:%M}\n帖子：{total}｜批次：{len(notes)}\n\n{final}"
-        return {"start":start, "end":end, "total":total, "batches":len(notes), "html":header + "\n\n" + ai._telegram_html_body(final), "plain":plain, "text":final}
+        return {"start":start, "end":end, "total":total, "batches":len(notes), "html":header + "\n\n" + _telegram_body(final), "plain":plain, "text":final}
     finally:
         _BUSY = False
 
