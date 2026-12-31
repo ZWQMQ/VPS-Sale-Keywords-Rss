@@ -9,6 +9,12 @@ import monitor  # noqa: E402
 
 
 class BuyInquiryTest(unittest.TestCase):
+    def test_mixed_collect_and_sell_request_is_buying(self):
+        title = "[收]+600收dartnode i7 独服哈，配置升级马上锁定了，赶紧出哈"
+        self.assertTrue(monitor.is_buy_inquiry(title))
+        self.assertFalse(monitor.has_trade_intent(title))
+        self.assertFalse(monitor.section_allows("trade", {"trade"}, title, False))
+
     def test_question_form_buy_requests(self):
         for title in (
             "有出绿云vds的吗",

@@ -1655,7 +1655,9 @@ async def _poll_once(context: ContextTypes.DEFAULT_TYPE, *, background_delivery:
                 post.get("category"), allowed, clean_title,
                 source_section_feed.get(post["source"], False),
             ):
-                if monitor.matches(haystack, kw["keyword"], kw["match_mode"]):
+                # 非目标版块的交易门禁只接受标题命中。摘要里的商家名、品牌名
+                # 不能单独把讨论帖送进交易 AI，更不能触发后续行情/评测分析。
+                if monitor.matches(clean_title, kw["keyword"], kw["match_mode"]):
                     gate_candidates.append(kw)
                 continue
             if monitor.matches(haystack, kw["keyword"], kw["match_mode"]):

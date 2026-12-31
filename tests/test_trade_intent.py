@@ -21,6 +21,12 @@ class TradeIntentTest(unittest.TestCase):
                 self.assertFalse(monitor.section_allows('日常', {'trade'}, title, False))
         self.assertFalse(monitor.is_buy_inquiry('请问多久能收到通知？'))
 
+    def test_laile_and_launch_words_are_not_sales(self):
+        for title in ("【快讯】dartnode杜甫的升级选项又出来了", "NoBrand 出来了新套餐"):
+            with self.subTest(title=title):
+                self.assertFalse(monitor.has_trade_intent(title))
+                self.assertFalse(monitor.section_allows("日常", {"trade"}, title, False))
+
     def test_launch_news_is_not_a_sale(self):
         for title in ('[快讯]nobrand将推出神秘的g8三网优化jp/sg', 'NoBrand 推出 G8 新套餐'):
             with self.subTest(title=title):

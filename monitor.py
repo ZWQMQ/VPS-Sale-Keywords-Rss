@@ -574,7 +574,7 @@ def is_test_report_title(title: str) -> bool:
 
 
 _TRADE_INTENT_RE = re.compile(
-    r"(?<!推)出(?!口|站|现|发|行|差|门|国|境|错|问题|故障|入|网|流|墙|版|处|租)"
+    r"(?<!推)出(?!口|站|现|发|行|差|门|国|境|错|问题|故障|入|网|流|墙|版|处|租|来)"
     r"|售(?!后|前|票)"
     r"|(?<!中|流)转(?!发|换|码|接|向|存|圈|载|播|区|网|链|录|身|弯|折|盘)"
     # 单独提到溢价只是行情信息。出、售、转由上面的分支识别，求购仍交给黑名单和 is_buy_inquiry 过滤。
@@ -618,6 +618,13 @@ _BUY_TO_ME_RE = re.compile(
     r"(?:出|卖|转|转让|转手|转售|匀|让)给(?:我|俺|偶)"
     r"|(?:出|卖|转|转让|转手|转售)(?:我|俺)(?:一|个|台|款|条|只|把|枚|张|两|几|部|辆|份|波|[吗么嘛呗吧])"
 )
+# “收+600收独服，赶紧出”是求购帖，不是卖家出售。仅在“收”与
+# 明确喊别人出货的语境同时出现时拦截，避免误伤“收款/收货后出…”等普通表达。
+_BUY_MIXED_RE = re.compile(
+    r"(?:[【\[]?收[】\]]?[^\n]{0,80}(?:赶紧出|有出的|出给我))"
+    r"|(?:赶紧出|有出的|出给我)[^\n]{0,80}[【\[]?收[】\]]?",
+    re.I,
+)
 
 # 英文求购：LowEndTalk 的 Service Transfers 属于交易分区，[WTB] 必须单独拦截。
 _WTB_EN_RE = re.compile(
@@ -635,6 +642,7 @@ def is_buy_inquiry(title: str) -> bool:
             or _BUY_INQUIRY_HISTORY_RE.search(text)
             or _BUY_INQUIRY_PRICE_RE.search(text)
             or _BUY_TO_ME_RE.search(text)
+            or _BUY_MIXED_RE.search(text)
             or _WTB_EN_RE.search(text)):
         return True
     # “有出…吗/有人出…吗/有老哥要出…吗”：弱引导词还须带问句或求联系/报价的语气。
