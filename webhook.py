@@ -3,8 +3,8 @@ Webhook fan-out: mirror the notifications Telegram receives to extra webhooks.
 
 Supported payload styles
 ------------------------
-  wecom   (企业微信 / 钉钉 群机器人):
-      {"msgtype": "text", "text": {"content": "..."}}
+  wecom   (企业微信 群机器人):
+      {"msgtype": "markdown_v2", "markdown_v2": {"content": "..."}}
   generic (默认，大多数自建 webhook / n8n / Slack 兼容端点):
       {"text": "..."}
 
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import json
 from typing import Any, Optional
 
 import aiohttp
@@ -27,8 +28,8 @@ import config
 
 logger = logging.getLogger(__name__)
 
-# 企业微信 text 消息体上限约 2048 字节，留出安全余量
-_WECOM_MAX_BYTES = 2000
+# 企业微信 markdown_v2 消息体上限 4096 字节，留出安全余量
+_WECOM_MAX_BYTES = 4000
 
 # 单次请求超时（秒）与重试次数
 _TIMEOUT = aiohttp.ClientTimeout(total=15)
@@ -49,8 +50,8 @@ def build_payload(webhook: dict, text: str) -> dict:
     """Build the JSON body for a webhook according to its type."""
     if webhook.get("type") == "wecom":
         return {
-            "msgtype": "text",
-            "text": {"content": _truncate_bytes(text, _WECOM_MAX_BYTES)},
+            "msgtype": "markdown_v2",
+            "markdown_v2": {"content": _truncate_bytes(text, _WECOM_MAX_BYTES)},
         }
     return {"text": text}
 
@@ -90,11 +91,18 @@ async def _post_one(
         try:
             async with session.post(url, json=payload) as resp:
                 if 200 <= resp.status < 300:
-                    return True
-                body = (await resp.text())[:200]
-                logger.warning(
-                    "Webhook [%s] HTTP %s: %s", name, resp.status, body
-                )
+                    if webhook.get("type") != "wecom":
+                        return True
+                    try:
+                        result = json.loads(await resp.text())
+                        code = result.get("errcode") if isinstance(result, dict) else None
+                        if type(code) is int and code == 0:
+                            return True
+                        logger.warning("Webhook [%s] 返回业务错误 errcode=%s", name, code if type(code) is int else "无效")
+                    except (ValueError, TypeError):
+                        logger.warning("Webhook [%s] 返回无效 JSON", name)
+                else:
+                    logger.warning("Webhook [%s] HTTP %s", name, resp.status)
         except Exception as exc:  # network error, timeout, bad URL …
             logger.warning(
                 "Webhook [%s] 第 %d 次发送失败: %s", name, attempt + 1, exc
@@ -105,15 +113,15 @@ async def _post_one(
     return False
 
 
-async def send_all(text: str) -> dict[str, bool]:
+async def send_all(text: str, *, hooks: Optional[list[dict]] = None) -> dict[str, bool]:
     """
-    Fan the given plain-text notification out to every configured webhook,
-    concurrently.
+    Fan the given notification text out to every configured webhook,
+    concurrently (WeCom receives Markdown V2, generic hooks receive plain text).
 
     Returns {webhook_name: success}. Never raises — a total failure to even
     start the session is logged and reported as all-False.
     """
-    hooks = getattr(config, "WEBHOOKS", [])
+    hooks = config._unique_webhook_names(getattr(config, "WEBHOOKS", []) if hooks is None else hooks)
     if not hooks:
         return {}
 
