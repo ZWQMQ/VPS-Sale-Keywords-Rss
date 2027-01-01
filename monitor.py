@@ -659,7 +659,11 @@ def exclude_trade_report(allowed, category, title: str) -> bool:
 
 
 def section_allows(post_category, allowed, title: str, section_feed: bool) -> bool:
-    """源锁定版块时，允许非目标版块中带出售特征的帖子参与匹配；求购问句一律跳过。"""
+    """是否属于源的目标版块，可直接匹配关键词。
+
+    非目标版块即使标题带“出售”字样也不直接放行，只允许作为 AI 交易门禁候选；
+    由 AI 判断是否真的是交易帖。求购问句仍一律跳过。
+    """
     if is_buy_inquiry(title):
         return False
     if allowed is None:
@@ -667,9 +671,7 @@ def section_allows(post_category, allowed, title: str, section_feed: bool) -> bo
     cat = canonical_category(post_category or "")
     if cat is None:
         return bool(section_feed)
-    if cat in allowed:
-        return True
-    return has_trade_intent(title)
+    return cat in allowed
 
 
 _NON_BUY_SHOU_RE = re.compile(r"收(?:的|款|费|到|了|入|取|据|回|纳|管)|(?:刚|已|新|才|先|后)收")

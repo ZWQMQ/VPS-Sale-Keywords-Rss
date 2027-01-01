@@ -29,7 +29,9 @@ class TradeIntentTest(unittest.TestCase):
                 self.assertFalse(monitor.section_allows('info', {'trade'}, title, False))
         for title in ('出一台 NoBrand G8', 'NoBrand 推出 G8，转让旧款 G7', '出刚推出的 NoBrand G8'):
             with self.subTest(title=title):
-                self.assertTrue(monitor.section_allows('info', {'trade'}, title, False))
+                self.assertTrue(monitor.has_trade_intent(title))
+                # 非目标版块不因“出售”字样直接放行，须交给 AI 交易门禁复判。
+                self.assertFalse(monitor.section_allows('info', {'trade'}, title, False))
 
     def test_daily_premium_discussions(self):
         for title in (
@@ -49,7 +51,7 @@ class TradeIntentTest(unittest.TestCase):
     def test_premium_with_explicit_trade_action(self):
         for title in ('溢价400出绿云', '绿云溢价转让', '溢价 200 元卖绿云', '溢价收 V.PS 东京'):
             with self.subTest(title=title):
-                self.assertTrue(monitor.section_allows('日常', {'trade'}, title, False))
+                self.assertFalse(monitor.section_allows('日常', {'trade'}, title, False))
         self.assertEqual(monitor.is_blacklisted({'title':'溢价收绿云'}, [{'keyword':'收'}]), '收')
 
     def test_network_relay_is_not_trade_intent(self):
@@ -115,7 +117,18 @@ class TradeIntentTest(unittest.TestCase):
         ):
             with self.subTest(title=title):
                 self.assertTrue(monitor.has_trade_intent(title))
-                self.assertTrue(monitor.section_allows("review", {"trade"}, title, False))
+                self.assertFalse(monitor.section_allows("review", {"trade"}, title, False))
+
+    def test_non_trade_section_never_bypasses_ai_by_sale_wording(self):
+        for title in (
+            "2027年第一天庆祝2026最后时刻开出的阿里云cdt",
+            "出一台阿里云CDT",
+            "阿里云CDT溢价转让",
+        ):
+            with self.subTest(title=title):
+                self.assertFalse(monitor.section_allows("日常", {"trade"}, title, False))
+        self.assertTrue(monitor.section_allows("交易", {"trade"}, "出一台阿里云CDT", False))
+        self.assertFalse(monitor.section_allows("日常", {"trade"}, "2027年第一天庆祝2026最后时刻开出的阿里云cdt", False))
 
     def test_taxi_nickname_still_matches_keyword_but_gate_rejects_review(self):
         title = "NQ  出租车taxi la only v6"

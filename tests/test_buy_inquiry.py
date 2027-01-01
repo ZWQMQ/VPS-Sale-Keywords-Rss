@@ -105,7 +105,7 @@ class BuyInquiryTest(unittest.TestCase):
         for title in ("出绿云vds，有人要吗？", "出绿云vds，有收的吗", "出绿云vds，要的私"):
             with self.subTest(title=title):
                 self.assertTrue(monitor.has_trade_intent(title))
-                self.assertTrue(monitor.section_allows("review", {"trade"}, title, False))
+                self.assertFalse(monitor.section_allows("review", {"trade"}, title, False))
 
     def test_non_trade_words_are_not_buy_inquiries(self):
         for title in (
